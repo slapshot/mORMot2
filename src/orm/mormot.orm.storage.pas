@@ -744,6 +744,11 @@ type
     fTrackChangesPersistence: IRestOrm;
     fTrackChangesDeleted: TInt64DynArray; // TIDDynArray
     fTrackChangesDeletedCount: integer;
+    // One retained, immutable serialized batch; separate from current dirty work.
+    fTrackChangesUnresolvedData: RawUtf8;
+    fTrackChangesExpected: TIDDynArray;
+    fTrackChangesGeneration: Int64;
+    fTrackChangesReplay: boolean;
     fCommitShouldNotUpdateFile: boolean;
     function UniqueFieldsUpdateOK(aRec: TOrm; aUpdateIndex: integer;
       aFields: PFieldBits): boolean;
@@ -1026,6 +1031,17 @@ type
     // - could be called from a background thread, e.g. once a few seconds
     // - returns false on error, true if changes have been pushed (or nothing to do)
     function TrackChangesAndFlush: boolean;
+    /// read an independent copy of the unresolved batch and its attempt token
+    // - false while sending or after resolution has been authorized
+    // - payload can contain sensitive data: do not log it
+    function TrackChangesUnresolved(out Data: RawUtf8;
+      out Generation: Int64): boolean;
+    /// explicit caller-verified resolution, never an automatic retry decision
+    // - AllApplied=true: all captured effects have been verified/reconciled
+    // - AllApplied=false: caller has verified NONE of the captured effects applied
+    // - false rejects stale tokens, active sends, or already authorized resolution
+    // - successful authorization of retry does not send until the next flush
+    function TrackChangesResolve(Generation: Int64; AllApplied: boolean): boolean;
     /// low-level TOnFindWhereEqual callback doing nothing
     class procedure DoNothingEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
     /// low-level TOnFindWhereEqual callback making PPointer(aDest)^ := aRec
@@ -3014,16 +3030,24 @@ procedure TRestStorageInMemory.TrackChanges(FieldBitsOffset: pointer;
 begin
   if self = nil then
     exit;
-  fTrackChangesFieldBitsOffset := 0;
-  fTrackChangesPersistence := nil;
-  if Persistence = nil then
-    exit;
-  if (FieldBitsOffset = nil) or
-     (PtrUInt(FieldBitsOffset) > PtrUInt(fStoredClass.InstanceSize)) then
-    ERestStorage.RaiseUtf8('%.TrackChanges(%)', [self, FieldBitsOffset]);
-  Persistence.Model.GetTableIndexExisting(fStoredClass); // ensure support table
-  fTrackChangesFieldBitsOffset := PtrUInt(FieldBitsOffset);
-  fTrackChangesPersistence := Persistence;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChanges'{$endif});
+  try
+    if fTrackChangesAndFlushRunning or (fTrackChangesUnresolvedData <> '') then
+      ERestStorage.RaiseUtf8('%.TrackChanges: unresolved flush', [self]);
+    if Persistence <> nil then
+    begin
+      if (FieldBitsOffset = nil) or
+         (PtrUInt(FieldBitsOffset) > PtrUInt(fStoredClass.InstanceSize)) then
+        ERestStorage.RaiseUtf8('%.TrackChanges(%)', [self, FieldBitsOffset]);
+      Persistence.Model.GetTableIndexExisting(fStoredClass);
+      fTrackChangesFieldBitsOffset := PtrUInt(FieldBitsOffset);
+    end
+    else
+      fTrackChangesFieldBitsOffset := 0;
+    fTrackChangesPersistence := Persistence;
+  finally
+    StorageUnLock;
+  end;
 end;
 
 procedure TRestStorageInMemory.TrackChangeUpdated(aRec: TOrm;
@@ -3050,80 +3074,195 @@ begin
   InternalTrackChangeUpdated(aRec, upd);
 end;
 
+function TRestStorageInMemory.TrackChangesUnresolved(out Data: RawUtf8;
+  out Generation: Int64): boolean;
+begin
+  Data := '';
+  Generation := 0;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesUnresolved'{$endif});
+  try
+    result := not fTrackChangesAndFlushRunning and not fTrackChangesReplay and
+              (fTrackChangesUnresolvedData <> '');
+    if result then
+    begin
+      Data := fTrackChangesUnresolvedData;
+      UniqueString(Data);
+      Generation := fTrackChangesGeneration;
+    end;
+  finally
+    StorageUnLock;
+  end;
+end;
+
+function TRestStorageInMemory.TrackChangesResolve(Generation: Int64;
+  AllApplied: boolean): boolean;
+begin
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesResolve'{$endif});
+  try
+    result := not fTrackChangesAndFlushRunning and not fTrackChangesReplay and
+              (fTrackChangesUnresolvedData <> '') and
+              (Generation = fTrackChangesGeneration);
+    if not result then
+      exit;
+    if AllApplied then
+    begin
+      fTrackChangesUnresolvedData := '';
+      fTrackChangesExpected := nil;
+    end
+    else
+      fTrackChangesReplay := true; // explicit proof of non-application required
+  finally
+    StorageUnLock;
+  end;
+end;
+
 function TRestStorageInMemory.TrackChangesAndFlush: boolean;
 var
   batch: TRestBatch;
   b: PFieldBits;
   off, i: PtrInt;
-  log: ISynLog;
-  p, pEnd: POrm; // this is the fastest pattern to iterate over the list
+  p, pEnd: POrm;
+  expected, results: TIDDynArray;
+  payload, wire: RawUtf8;
+  capture: boolean;
+  status: integer;
 begin
-  result := true; // success (may be no write at all)
-  off := fTrackChangesFieldBitsOffset;
-  if (off = 0) or
-     fTrackChangesAndFlushRunning or
-     (fTrackChangesPersistence = nil) or
-     ((fCount = 0) and
-      (fTrackChangesDeletedCount = 0)) then
-    exit;
-  fTrackChangesAndFlushRunning := true; // paranoid check if BatchSend is slow
-  batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
+  result := false;
+  // Serialize flush admission and configuration without holding the lock on send.
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesAndFlush'{$endif});
   try
-    // fill the batch instance with pending tracked changes
-    StorageLock({modify=}false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesAndFlush'{$endif});
-    try
-      // delete any previous value before any Add/Update
-      for i := 0 to fTrackChangesDeletedCount - 1 do
-        batch.Delete(fTrackChangesDeleted[i]);
-      if fTrackChangesDeletedCount > 10000 then
-        fTrackChangesDeleted := nil;  // release memory only if > 16KB
-      fTrackChangesDeletedCount := 0; // flush
-      // first loop is for all Add() - to generate multi-insert if possible
-      p := pointer(fValue);
-      pEnd := p;
-      inc(pEnd, fCount); // also safe when fValue is nil or full
-      while p <> pEnd do
-      begin
-        b := pointer(PAnsiChar(p^) + off);
-        if IsAllFields(b^) then
-        begin
-          if log = nil then // only start logging if something is to be written
-            logclass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
-          batch.Add(p^, {senddata=}true, {forceid=}true, ALL_FIELDS, true);
-          FillZero(b^); // flush
-        end;
-        inc(p);
-      end;
-      // next loop is for all Update() - not worth regrouping by fieldbits
-      p := pointer(fValue);
-      while p <> pEnd do
-      begin
-        b := pointer(PAnsiChar(p^) + off);
-        if not IsZero(b^) then
-        begin
-          if log = nil then
-            logclass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
-          batch.Update(p^, b^, {DoNotAutoComputeFields=}true);
-          FillZero(b^); // flush
-        end;
-        inc(p);
-      end;
-    finally
-      StorageUnLock;
+    if fTrackChangesAndFlushRunning then
+      exit;
+    capture := fTrackChangesUnresolvedData = '';
+    if not capture and not fTrackChangesReplay then
+      exit; // fail closed: do not discard or blindly resend an uncertain batch
+    off := fTrackChangesFieldBitsOffset;
+    if (off = 0) or (fTrackChangesPersistence = nil) then
+    begin
+      result := capture;
+      exit;
     end;
-    // send the pending data as batch in the background thread
-    if batch.Count > 0 then
-      if fTrackChangesPersistence.BatchSend(batch) <> HTTP_SUCCESS then
-      begin
-        if log = nil then // deletion-only batch (or logging disabled)
-          logclass.Add.Log(sllError, 'TrackChangesAndFlush: SendBatch error', self)
-        else
-          log.Log(sllError, 'TrackChangesAndFlush: SendBatch error', self);
-        result := false; // notify error
-      end;
+    if capture and (fCount = 0) and (fTrackChangesDeletedCount = 0) then
+    begin
+      result := true;
+      exit;
+    end;
+    fTrackChangesAndFlushRunning := true;
+    fTrackChangesReplay := false; // consume a single explicit authorization
   finally
-    fTrackChangesAndFlushRunning := false;
-    batch.Free;
+    StorageUnLock;
+  end;
+  batch := nil;
+  try
+    try
+      if capture then
+      begin
+        batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
+        StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesCapture'{$endif});
+        try
+          // Do not clear any dirty bits or deletion IDs until capture completes.
+          SetLength(expected, fCount + fTrackChangesDeletedCount);
+          for i := 0 to fTrackChangesDeletedCount - 1 do
+          begin
+            if batch.Delete(fTrackChangesDeleted[i]) <> i then
+              exit;
+            expected[i] := HTTP_SUCCESS;
+          end;
+          p := pointer(fValue);
+          pEnd := p;
+          inc(pEnd, fCount);
+          while p <> pEnd do
+          begin
+            b := pointer(PAnsiChar(p^) + off);
+            if IsAllFields(b^) then
+            begin
+              i := batch.Count;
+              if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
+                exit;
+              expected[i] := p^.IDValue;
+            end;
+            inc(p);
+          end;
+          p := pointer(fValue);
+          while p <> pEnd do
+          begin
+            b := pointer(PAnsiChar(p^) + off);
+            if not IsZero(b^) and not IsAllFields(b^) then
+            begin
+              i := batch.Count;
+              if batch.Update(p^, b^, true) <> i then
+                exit;
+              expected[i] := HTTP_SUCCESS;
+            end;
+            inc(p);
+          end;
+          if batch.Count = 0 then
+          begin
+            result := true;
+            exit;
+          end;
+          SetLength(expected, batch.Count);
+          if not batch.PrepareForSending(payload) or (payload = '') then
+            exit;
+          // Publish the full owned snapshot BEFORE clearing the captured work.
+          fTrackChangesUnresolvedData := payload;
+          fTrackChangesExpected := expected;
+          if fTrackChangesDeletedCount > 10000 then
+            fTrackChangesDeleted := nil;
+          fTrackChangesDeletedCount := 0;
+          p := pointer(fValue);
+          while p <> pEnd do
+          begin
+            b := pointer(PAnsiChar(p^) + off);
+            FillZero(b^);
+            inc(p);
+          end;
+        finally
+          StorageUnLock;
+        end;
+      end;
+      // The raw BatchSend parser may modify Data in-place. Never send the snapshot.
+      wire := fTrackChangesUnresolvedData;
+      UniqueString(wire);
+      inc(fTrackChangesGeneration); // each send gets a fresh resolution token
+      status := fTrackChangesPersistence.BatchSend(fStoredClass, wire, results,
+        length(fTrackChangesExpected));
+      if (status = HTTP_SUCCESS) and
+         (length(results) = length(fTrackChangesExpected)) then
+      begin
+        result := true;
+        for i := 0 to high(results) do
+          if results[i] <> fTrackChangesExpected[i] then
+          begin
+            result := false;
+            break;
+          end;
+      end;
+    except
+      on E: Exception do
+      begin
+        result := false;
+        logclass.Add.Log(sllError, 'TrackChangesAndFlush: %', [E.ClassName], self);
+      end;
+    end;
+    if not result then
+      logclass.Add.Log(sllError, 'TrackChangesAndFlush: unresolved batch', self);
+  finally
+    try
+      batch.Free;
+    finally
+      StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesComplete'{$endif});
+      try
+        if result then
+        begin
+          fTrackChangesUnresolvedData := '';
+          fTrackChangesExpected := nil;
+        end;
+        fTrackChangesAndFlushRunning := false;
+      finally
+        StorageUnLock;
+      end;
+    end;
   end;
 end;
 
