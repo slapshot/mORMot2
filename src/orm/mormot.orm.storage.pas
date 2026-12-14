@@ -3120,7 +3120,7 @@ function TRestStorageInMemory.TrackChangesAndFlush: boolean;
 var
   batch: TRestBatch;
   b: PFieldBits;
-  off, i, maxExpected: PtrInt;
+  off, i, maxExpected, firstDirty: PtrInt;
   p, pEnd: POrm;
   expected, results: TIDDynArray;
   payload, wire: RawUtf8;
@@ -3174,9 +3174,31 @@ begin
     try
       if capture then
       begin
-        batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
         StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesCapture'{$endif});
         try
+          // With no deletions, discover the first dirty row before allocating.
+          // Under this same lock, no capture callback has run yet.
+          firstDirty := 0;
+          if fTrackChangesDeletedCount = 0 then
+          begin
+            p := pointer(fValue);
+            pEnd := p;
+            inc(pEnd, fCount);
+            while p <> pEnd do
+            begin
+              b := pointer(PAnsiChar(p^) + off);
+              if not IsZero(b^) then
+                break;
+              inc(p);
+              inc(firstDirty);
+            end;
+            if p = pEnd then
+            begin
+              result := true;
+              exit;
+            end;
+          end;
+          batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
           // Do not clear any dirty bits or deletion IDs until capture completes.
           maxExpected := PtrInt(fCount) + PtrInt(fTrackChangesDeletedCount);
           // Deletion count is known; reserve further entries only on demand.
@@ -3190,6 +3212,9 @@ begin
           p := pointer(fValue);
           pEnd := p;
           inc(pEnd, fCount);
+          // Reuse the clean-prefix discovery for the Add pass only.
+          // With deletions firstDirty is zero, preserving the original scan.
+          inc(p, firstDirty);
           while p <> pEnd do
           begin
             b := pointer(PAnsiChar(p^) + off);
