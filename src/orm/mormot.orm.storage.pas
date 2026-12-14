@@ -3120,12 +3120,29 @@ function TRestStorageInMemory.TrackChangesAndFlush: boolean;
 var
   batch: TRestBatch;
   b: PFieldBits;
-  off, i: PtrInt;
+  off, i, maxExpected: PtrInt;
   p, pEnd: POrm;
   expected, results: TIDDynArray;
   payload, wire: RawUtf8;
   capture: boolean;
   status: integer;
+  procedure GrowExpected;
+  var
+    capacity: PtrInt;
+  begin
+    capacity := length(expected);
+    if capacity >= maxExpected then
+      ERestStorage.RaiseUtf8('%.TrackChangesAndFlush: invalid expected count', [self]);
+    if capacity < 16 then
+      capacity := 16
+    else if capacity > maxExpected div 2 then
+      capacity := maxExpected
+    else
+      capacity := capacity * 2;
+    if capacity > maxExpected then
+      capacity := maxExpected;
+    SetLength(expected, capacity);
+  end;
 begin
   result := false;
   // Serialize flush admission and configuration without holding the lock on send.
@@ -3161,7 +3178,9 @@ begin
         StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesCapture'{$endif});
         try
           // Do not clear any dirty bits or deletion IDs until capture completes.
-          SetLength(expected, fCount + fTrackChangesDeletedCount);
+          maxExpected := PtrInt(fCount) + PtrInt(fTrackChangesDeletedCount);
+          // Deletion count is known; reserve further entries only on demand.
+          SetLength(expected, fTrackChangesDeletedCount);
           for i := 0 to fTrackChangesDeletedCount - 1 do
           begin
             if batch.Delete(fTrackChangesDeleted[i]) <> i then
@@ -3179,6 +3198,8 @@ begin
               i := batch.Count;
               if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
                 exit;
+              if i = length(expected) then
+                GrowExpected;
               expected[i] := p^.IDValue;
             end;
             inc(p);
@@ -3192,6 +3213,8 @@ begin
               i := batch.Count;
               if batch.Update(p^, b^, true) <> i then
                 exit;
+              if i = length(expected) then
+                GrowExpected;
               expected[i] := HTTP_SUCCESS;
             end;
             inc(p);
