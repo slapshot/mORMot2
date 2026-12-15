@@ -3210,6 +3210,9 @@ begin
       inc(p);
     end;
     p := pointer(fValue);
+    // The clean prefix was verified under this same lock.
+    // Reuse it for partial updates, not only the Add discovery pass.
+    inc(p, firstDirty);
     while p <> pEnd do
     begin
       b := pointer(PAnsiChar(p^) + off);
@@ -3239,6 +3242,8 @@ begin
       fTrackChangesDeleted := nil;
     fTrackChangesDeletedCount := 0;
     p := pointer(fValue);
+    // The same prefix is still clean: StorageLock has not been released.
+    inc(p, firstDirty);
     while p <> pEnd do
     begin
       b := pointer(PAnsiChar(p^) + off);
