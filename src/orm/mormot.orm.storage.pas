@@ -769,6 +769,17 @@ type
     // - this method is very fast and optimized (for search and JSON serializing)
     function GetJsonValues(Stream: TStream; Expand: boolean;
       Stmt: TSelectStatement): PtrInt;
+  private
+    // capture owns the lock, caller owns batch and managed buffers
+    // true with Captured=false means a successful no-op
+    function CaptureTrackedChanges(off: PtrInt; var batch: TRestBatch;
+      var expected: TIDDynArray; var payload: RawUtf8;
+      out Captured: boolean): boolean;
+    // send a writable copy and validate every expected outcome
+    function SendTrackedChanges(var wire: RawUtf8;
+      var results: TIDDynArray): boolean;
+    // clear the retained snapshot only on successful completion
+    procedure CompleteTrackedChanges(Succeeded: boolean);
   public
     /// TRestOrmServer.Uri use it for Static.EngineList to by-pass virtual table
     // - overridden method to handle basic queries as handled by EngineList()
@@ -3116,16 +3127,13 @@ begin
   end;
 end;
 
-function TRestStorageInMemory.TrackChangesAndFlush: boolean;
+function TRestStorageInMemory.CaptureTrackedChanges(off: PtrInt;
+  var batch: TRestBatch; var expected: TIDDynArray; var payload: RawUtf8;
+  out Captured: boolean): boolean;
 var
-  batch: TRestBatch;
   b: PFieldBits;
-  off, i, maxExpected, firstDirty: PtrInt;
+  i, maxExpected, firstDirty: PtrInt;
   p, pEnd: POrm;
-  expected, results: TIDDynArray;
-  payload, wire: RawUtf8;
-  capture: boolean;
-  status: integer;
   procedure GrowExpected;
   var
     capacity: PtrInt;
@@ -3143,6 +3151,155 @@ var
       capacity := maxExpected;
     SetLength(expected, capacity);
   end;
+begin
+  result := false;
+  Captured := false;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesCapture'{$endif});
+  try
+    // With no deletions, discover the first dirty row before allocating.
+    // Under this same lock, no capture callback has run yet.
+    firstDirty := 0;
+    if fTrackChangesDeletedCount = 0 then
+    begin
+      p := pointer(fValue);
+      pEnd := p;
+      inc(pEnd, fCount);
+      while p <> pEnd do
+      begin
+        b := pointer(PAnsiChar(p^) + off);
+        if not IsZero(b^) then
+          break;
+        inc(p);
+        inc(firstDirty);
+      end;
+      if p = pEnd then
+      begin
+        result := true;
+        exit;
+      end;
+    end;
+    batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
+    // Do not clear any dirty bits or deletion IDs until capture completes.
+    maxExpected := PtrInt(fCount) + PtrInt(fTrackChangesDeletedCount);
+    // Deletion count is known; reserve further entries only on demand.
+    SetLength(expected, fTrackChangesDeletedCount);
+    for i := 0 to fTrackChangesDeletedCount - 1 do
+    begin
+      if batch.Delete(fTrackChangesDeleted[i]) <> i then
+        exit;
+      expected[i] := HTTP_SUCCESS;
+    end;
+    p := pointer(fValue);
+    pEnd := p;
+    inc(pEnd, fCount);
+    // Reuse the clean-prefix discovery for the Add pass only.
+    // With deletions firstDirty is zero, preserving the original scan.
+    inc(p, firstDirty);
+    while p <> pEnd do
+    begin
+      b := pointer(PAnsiChar(p^) + off);
+      if IsAllFields(b^) then
+      begin
+        i := batch.Count;
+        if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
+          exit;
+        if i = length(expected) then
+          GrowExpected;
+        expected[i] := p^.IDValue;
+      end;
+      inc(p);
+    end;
+    p := pointer(fValue);
+    while p <> pEnd do
+    begin
+      b := pointer(PAnsiChar(p^) + off);
+      if not IsZero(b^) and not IsAllFields(b^) then
+      begin
+        i := batch.Count;
+        if batch.Update(p^, b^, true) <> i then
+          exit;
+        if i = length(expected) then
+          GrowExpected;
+        expected[i] := HTTP_SUCCESS;
+      end;
+      inc(p);
+    end;
+    if batch.Count = 0 then
+    begin
+      result := true;
+      exit;
+    end;
+    SetLength(expected, batch.Count);
+    if not batch.PrepareForSending(payload) or (payload = '') then
+      exit;
+    // Publish the full owned snapshot BEFORE clearing the captured work.
+    fTrackChangesUnresolvedData := payload;
+    fTrackChangesExpected := expected;
+    if fTrackChangesDeletedCount > 10000 then
+      fTrackChangesDeleted := nil;
+    fTrackChangesDeletedCount := 0;
+    p := pointer(fValue);
+    while p <> pEnd do
+    begin
+      b := pointer(PAnsiChar(p^) + off);
+      FillZero(b^);
+      inc(p);
+    end;
+    Captured := true;
+    result := true;
+  finally
+    StorageUnLock;
+  end;
+end;
+
+function TRestStorageInMemory.SendTrackedChanges(var wire: RawUtf8;
+  var results: TIDDynArray): boolean;
+var
+  i: PtrInt;
+  status: integer;
+begin
+  result := false;
+  // The raw BatchSend parser may modify Data in-place. Never send the snapshot.
+  wire := fTrackChangesUnresolvedData;
+  UniqueString(wire);
+  inc(fTrackChangesGeneration); // each send gets a fresh resolution token
+  status := fTrackChangesPersistence.BatchSend(fStoredClass, wire, results,
+    length(fTrackChangesExpected));
+  if (status = HTTP_SUCCESS) and
+     (length(results) = length(fTrackChangesExpected)) then
+  begin
+    result := true;
+    for i := 0 to high(results) do
+      if results[i] <> fTrackChangesExpected[i] then
+      begin
+        result := false;
+        break;
+      end;
+  end;
+end;
+
+procedure TRestStorageInMemory.CompleteTrackedChanges(Succeeded: boolean);
+begin
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesComplete'{$endif});
+  try
+    if Succeeded then
+    begin
+      fTrackChangesUnresolvedData := '';
+      fTrackChangesExpected := nil;
+    end;
+    fTrackChangesAndFlushRunning := false;
+  finally
+    StorageUnLock;
+  end;
+end;
+
+function TRestStorageInMemory.TrackChangesAndFlush: boolean;
+var
+  batch: TRestBatch;
+  off: PtrInt;
+  expected, results: TIDDynArray;
+  payload, wire: RawUtf8;
+  capture, captured: boolean;
 begin
   result := false;
   // Serialize flush admission and configuration without holding the lock on send.
@@ -3174,118 +3331,15 @@ begin
     try
       if capture then
       begin
-        StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesCapture'{$endif});
-        try
-          // With no deletions, discover the first dirty row before allocating.
-          // Under this same lock, no capture callback has run yet.
-          firstDirty := 0;
-          if fTrackChangesDeletedCount = 0 then
-          begin
-            p := pointer(fValue);
-            pEnd := p;
-            inc(pEnd, fCount);
-            while p <> pEnd do
-            begin
-              b := pointer(PAnsiChar(p^) + off);
-              if not IsZero(b^) then
-                break;
-              inc(p);
-              inc(firstDirty);
-            end;
-            if p = pEnd then
-            begin
-              result := true;
-              exit;
-            end;
-          end;
-          batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
-          // Do not clear any dirty bits or deletion IDs until capture completes.
-          maxExpected := PtrInt(fCount) + PtrInt(fTrackChangesDeletedCount);
-          // Deletion count is known; reserve further entries only on demand.
-          SetLength(expected, fTrackChangesDeletedCount);
-          for i := 0 to fTrackChangesDeletedCount - 1 do
-          begin
-            if batch.Delete(fTrackChangesDeleted[i]) <> i then
-              exit;
-            expected[i] := HTTP_SUCCESS;
-          end;
-          p := pointer(fValue);
-          pEnd := p;
-          inc(pEnd, fCount);
-          // Reuse the clean-prefix discovery for the Add pass only.
-          // With deletions firstDirty is zero, preserving the original scan.
-          inc(p, firstDirty);
-          while p <> pEnd do
-          begin
-            b := pointer(PAnsiChar(p^) + off);
-            if IsAllFields(b^) then
-            begin
-              i := batch.Count;
-              if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
-                exit;
-              if i = length(expected) then
-                GrowExpected;
-              expected[i] := p^.IDValue;
-            end;
-            inc(p);
-          end;
-          p := pointer(fValue);
-          while p <> pEnd do
-          begin
-            b := pointer(PAnsiChar(p^) + off);
-            if not IsZero(b^) and not IsAllFields(b^) then
-            begin
-              i := batch.Count;
-              if batch.Update(p^, b^, true) <> i then
-                exit;
-              if i = length(expected) then
-                GrowExpected;
-              expected[i] := HTTP_SUCCESS;
-            end;
-            inc(p);
-          end;
-          if batch.Count = 0 then
-          begin
-            result := true;
-            exit;
-          end;
-          SetLength(expected, batch.Count);
-          if not batch.PrepareForSending(payload) or (payload = '') then
-            exit;
-          // Publish the full owned snapshot BEFORE clearing the captured work.
-          fTrackChangesUnresolvedData := payload;
-          fTrackChangesExpected := expected;
-          if fTrackChangesDeletedCount > 10000 then
-            fTrackChangesDeleted := nil;
-          fTrackChangesDeletedCount := 0;
-          p := pointer(fValue);
-          while p <> pEnd do
-          begin
-            b := pointer(PAnsiChar(p^) + off);
-            FillZero(b^);
-            inc(p);
-          end;
-        finally
-          StorageUnLock;
+        if not CaptureTrackedChanges(off, batch, expected, payload, captured) then
+          exit;
+        if not captured then
+        begin
+          result := true;
+          exit;
         end;
       end;
-      // The raw BatchSend parser may modify Data in-place. Never send the snapshot.
-      wire := fTrackChangesUnresolvedData;
-      UniqueString(wire);
-      inc(fTrackChangesGeneration); // each send gets a fresh resolution token
-      status := fTrackChangesPersistence.BatchSend(fStoredClass, wire, results,
-        length(fTrackChangesExpected));
-      if (status = HTTP_SUCCESS) and
-         (length(results) = length(fTrackChangesExpected)) then
-      begin
-        result := true;
-        for i := 0 to high(results) do
-          if results[i] <> fTrackChangesExpected[i] then
-          begin
-            result := false;
-            break;
-          end;
-      end;
+      result := SendTrackedChanges(wire, results);
     except
       on E: Exception do
       begin
@@ -3299,17 +3353,7 @@ begin
     try
       batch.Free;
     finally
-      StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesComplete'{$endif});
-      try
-        if result then
-        begin
-          fTrackChangesUnresolvedData := '';
-          fTrackChangesExpected := nil;
-        end;
-        fTrackChangesAndFlushRunning := false;
-      finally
-        StorageUnLock;
-      end;
+      CompleteTrackedChanges(result);
     end;
   end;
 end;
