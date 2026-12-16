@@ -703,6 +703,21 @@ type
       read fHasher;
   end;
 
+{$ifdef RESTMEMORY_PROFILE}
+  TRestMemoryProfilePhase = (rpNone, rpAdmissionWait, rpAdmissionHold,
+    rpCaptureWait, rpDiscovery, rpBatchSetup, rpDelete, rpAdd, rpUpdate,
+    rpFinalize, rpPublish, rpClear, rpCaptureUnlock, rpWireCopy, rpSend,
+    rpValidate, rpCleanup, rpCompleteWait, rpCompleteHold, rpDone);
+  TRestMemoryFlushProfile = record
+    ElapsedUs: array[TRestMemoryProfilePhase] of Int64;
+    StartedUs, LastUs, TotalUs: Int64;
+    Phase: TRestMemoryProfilePhase;
+    Rows, Deleted, DiscoveryVisits, AddVisits, UpdateVisits, ClearVisits,
+      Added, Updated, ExpectedGrows, ExpectedCapacity, PayloadBytes: PtrInt;
+    Succeeded, Captured, Replay: boolean;
+  end;
+{$endif}
+
   /// REST storage with direct access to a TOrmObjArray memory-stored table
   // - store the associated TOrm values in memory
   // - handle one TOrm per TRestStorageInMemory instance
@@ -774,12 +789,15 @@ type
     // true with Captured=false means a successful no-op
     function CaptureTrackedChanges(off: PtrInt; var batch: TRestBatch;
       var expected: TIDDynArray; var payload: RawUtf8;
-      out Captured: boolean): boolean;
+      out Captured: boolean
+      {$ifdef RESTMEMORY_PROFILE}; var Prof: TRestMemoryFlushProfile{$endif}): boolean;
     // send a writable copy and validate every expected outcome
     function SendTrackedChanges(var wire: RawUtf8;
-      var results: TIDDynArray): boolean;
+      var results: TIDDynArray
+      {$ifdef RESTMEMORY_PROFILE}; var Prof: TRestMemoryFlushProfile{$endif}): boolean;
     // clear the retained snapshot only on successful completion
-    procedure CompleteTrackedChanges(Succeeded: boolean);
+    procedure CompleteTrackedChanges(Succeeded: boolean
+      {$ifdef RESTMEMORY_PROFILE}; var Prof: TRestMemoryFlushProfile{$endif});
   public
     /// TRestOrmServer.Uri use it for Static.EngineList to by-pass virtual table
     // - overridden method to handle basic queries as handled by EngineList()
@@ -1574,10 +1592,35 @@ function ToText(t: TOrmVirtualTableTransaction): PShortString; overload;
 function BatchExtractSimpleID(var Sent: PUtf8Char): TID;
 
 
+{$ifdef RESTMEMORY_PROFILE}
+// Read immediately after the synchronous call on the same thread.
+function RestMemoryLastFlushProfile: TRestMemoryFlushProfile;
+{$endif}
+
 implementation
 
 uses
   mormot.rest.server;
+
+{$ifdef RESTMEMORY_PROFILE}
+threadvar
+  LastRestMemoryProfile: TRestMemoryFlushProfile;
+
+function RestMemoryLastFlushProfile: TRestMemoryFlushProfile;
+begin
+  result := LastRestMemoryProfile;
+end;
+
+procedure ProfileStep(var P: TRestMemoryFlushProfile; Next: TRestMemoryProfilePhase);
+var
+  NowUs: Int64;
+begin
+  QueryPerformanceMicroSeconds(NowUs);
+  inc(P.ElapsedUs[P.Phase], NowUs - P.LastUs);
+  P.LastUs := NowUs;
+  P.Phase := Next;
+end;
+{$endif}
 
 
 
@@ -3129,7 +3172,8 @@ end;
 
 function TRestStorageInMemory.CaptureTrackedChanges(off: PtrInt;
   var batch: TRestBatch; var expected: TIDDynArray; var payload: RawUtf8;
-  out Captured: boolean): boolean;
+  out Captured: boolean
+      {$ifdef RESTMEMORY_PROFILE}; var Prof: TRestMemoryFlushProfile{$endif}): boolean;
 var
   b: PFieldBits;
   i, maxExpected, firstDirty: PtrInt;
@@ -3150,12 +3194,24 @@ var
     if capacity > maxExpected then
       capacity := maxExpected;
     SetLength(expected, capacity);
+{$ifdef RESTMEMORY_PROFILE}
+    inc(Prof.ExpectedGrows);
+    Prof.ExpectedCapacity := capacity;
+{$endif}
   end;
 begin
   result := false;
   Captured := false;
+{$ifdef RESTMEMORY_PROFILE}
+  ProfileStep(Prof, rpCaptureWait);
+{$endif}
   StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesCapture'{$endif});
   try
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpDiscovery);
+    Prof.Rows := fCount;
+    Prof.Deleted := fTrackChangesDeletedCount;
+{$endif}
     // With no deletions, discover the first dirty row before allocating.
     // Under this same lock, no capture callback has run yet.
     firstDirty := 0;
@@ -3172,23 +3228,38 @@ begin
         inc(p);
         inc(firstDirty);
       end;
+{$ifdef RESTMEMORY_PROFILE}
+      Prof.DiscoveryVisits := firstDirty;
+      if p <> pEnd then
+        inc(Prof.DiscoveryVisits);
+{$endif}
       if p = pEnd then
       begin
         result := true;
         exit;
       end;
     end;
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpBatchSetup);
+{$endif}
     batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
     // Do not clear any dirty bits or deletion IDs until capture completes.
     maxExpected := PtrInt(fCount) + PtrInt(fTrackChangesDeletedCount);
     // Deletion count is known; reserve further entries only on demand.
     SetLength(expected, fTrackChangesDeletedCount);
+{$ifdef RESTMEMORY_PROFILE}
+    Prof.ExpectedCapacity := length(expected);
+    ProfileStep(Prof, rpDelete);
+{$endif}
     for i := 0 to fTrackChangesDeletedCount - 1 do
     begin
       if batch.Delete(fTrackChangesDeleted[i]) <> i then
         exit;
       expected[i] := HTTP_SUCCESS;
     end;
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpAdd);
+{$endif}
     p := pointer(fValue);
     pEnd := p;
     inc(pEnd, fCount);
@@ -3210,7 +3281,12 @@ begin
       inc(p);
     end;
     p := pointer(fValue);
-    // The clean prefix was verified under this same lock.
+    // The clean prefix
+{$ifdef RESTMEMORY_PROFILE}
+    Prof.AddVisits := fCount - firstDirty;
+    Prof.Added := batch.Count - Prof.Deleted;
+    ProfileStep(Prof, rpUpdate);
+{$endif} was verified under this same lock.
     // Reuse it for partial updates, not only the Add discovery pass.
     inc(p, firstDirty);
     while p <> pEnd do
@@ -3227,6 +3303,11 @@ begin
       end;
       inc(p);
     end;
+{$ifdef RESTMEMORY_PROFILE}
+    Prof.UpdateVisits := fCount - firstDirty;
+    Prof.Updated := batch.Count - Prof.Deleted - Prof.Added;
+    ProfileStep(Prof, rpFinalize);
+{$endif}
     if batch.Count = 0 then
     begin
       result := true;
@@ -3235,12 +3316,19 @@ begin
     SetLength(expected, batch.Count);
     if not batch.PrepareForSending(payload) or (payload = '') then
       exit;
+{$ifdef RESTMEMORY_PROFILE}
+    Prof.PayloadBytes := length(payload);
+    ProfileStep(Prof, rpPublish);
+{$endif}
     // Publish the full owned snapshot BEFORE clearing the captured work.
     fTrackChangesUnresolvedData := payload;
     fTrackChangesExpected := expected;
     if fTrackChangesDeletedCount > 10000 then
       fTrackChangesDeleted := nil;
     fTrackChangesDeletedCount := 0;
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpClear);
+{$endif}
     p := pointer(fValue);
     // The same prefix is still clean: StorageLock has not been released.
     inc(p, firstDirty);
@@ -3250,26 +3338,47 @@ begin
       FillZero(b^);
       inc(p);
     end;
+{$ifdef RESTMEMORY_PROFILE}
+    Prof.ClearVisits := fCount - firstDirty;
+    Prof.Captured := true;
+{$endif}
     Captured := true;
     result := true;
   finally
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpCaptureUnlock);
+{$endif}
     StorageUnLock;
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpNone);
+{$endif}
   end;
 end;
 
 function TRestStorageInMemory.SendTrackedChanges(var wire: RawUtf8;
-  var results: TIDDynArray): boolean;
+  var results: TIDDynArray
+      {$ifdef RESTMEMORY_PROFILE}; var Prof: TRestMemoryFlushProfile{$endif}): boolean;
 var
   i: PtrInt;
   status: integer;
 begin
   result := false;
   // The raw BatchSend parser may modify Data in-place. Never send the snapshot.
+{$ifdef RESTMEMORY_PROFILE}
+  ProfileStep(Prof, rpWireCopy);
+{$endif}
   wire := fTrackChangesUnresolvedData;
   UniqueString(wire);
+{$ifdef RESTMEMORY_PROFILE}
+  Prof.PayloadBytes := length(wire);
+  ProfileStep(Prof, rpSend);
+{$endif}
   inc(fTrackChangesGeneration); // each send gets a fresh resolution token
   status := fTrackChangesPersistence.BatchSend(fStoredClass, wire, results,
     length(fTrackChangesExpected));
+{$ifdef RESTMEMORY_PROFILE}
+  ProfileStep(Prof, rpValidate);
+{$endif}
   if (status = HTTP_SUCCESS) and
      (length(results) = length(fTrackChangesExpected)) then
   begin
@@ -3283,10 +3392,17 @@ begin
   end;
 end;
 
-procedure TRestStorageInMemory.CompleteTrackedChanges(Succeeded: boolean);
+procedure TRestStorageInMemory.CompleteTrackedChanges(Succeeded: boolean
+      {$ifdef RESTMEMORY_PROFILE}; var Prof: TRestMemoryFlushProfile{$endif});
 begin
+{$ifdef RESTMEMORY_PROFILE}
+  ProfileStep(Prof, rpCompleteWait);
+{$endif}
   StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesComplete'{$endif});
   try
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpCompleteHold);
+{$endif}
     if Succeeded then
     begin
       fTrackChangesUnresolvedData := '';
@@ -3295,6 +3411,9 @@ begin
     fTrackChangesAndFlushRunning := false;
   finally
     StorageUnLock;
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpNone);
+{$endif}
   end;
 end;
 
@@ -3305,11 +3424,24 @@ var
   expected, results: TIDDynArray;
   payload, wire: RawUtf8;
   capture, captured: boolean;
+{$ifdef RESTMEMORY_PROFILE}
+  Prof: TRestMemoryFlushProfile;
+{$endif}
 begin
   result := false;
+{$ifdef RESTMEMORY_PROFILE}
+  FillChar(Prof, SizeOf(Prof), 0);
+  QueryPerformanceMicroSeconds(Prof.StartedUs);
+  Prof.LastUs := Prof.StartedUs;
+  try
+    ProfileStep(Prof, rpAdmissionWait);
+{$endif}
   // Serialize flush admission and configuration without holding the lock on send.
   StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesAndFlush'{$endif});
   try
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpAdmissionHold);
+{$endif}
     if fTrackChangesAndFlushRunning then
       exit;
     capture := fTrackChangesUnresolvedData = '';
@@ -3326,17 +3458,24 @@ begin
       result := true;
       exit;
     end;
+{$ifdef RESTMEMORY_PROFILE}
+    Prof.Replay := not capture;
+{$endif}
     fTrackChangesAndFlushRunning := true;
     fTrackChangesReplay := false; // consume a single explicit authorization
   finally
     StorageUnLock;
+{$ifdef RESTMEMORY_PROFILE}
+    ProfileStep(Prof, rpNone);
+{$endif}
   end;
   batch := nil;
   try
     try
       if capture then
       begin
-        if not CaptureTrackedChanges(off, batch, expected, payload, captured) then
+        if not CaptureTrackedChanges(off, batch, expected, payload, captured
+          {$ifdef RESTMEMORY_PROFILE}, Prof{$endif}) then
           exit;
         if not captured then
         begin
@@ -3344,7 +3483,8 @@ begin
           exit;
         end;
       end;
-      result := SendTrackedChanges(wire, results);
+      result := SendTrackedChanges(wire, results
+        {$ifdef RESTMEMORY_PROFILE}, Prof{$endif});
     except
       on E: Exception do
       begin
@@ -3356,11 +3496,23 @@ begin
       logclass.Add.Log(sllError, 'TrackChangesAndFlush: unresolved batch', self);
   finally
     try
+{$ifdef RESTMEMORY_PROFILE}
+      ProfileStep(Prof, rpCleanup);
+{$endif}
       batch.Free;
     finally
-      CompleteTrackedChanges(result);
+      CompleteTrackedChanges(result
+        {$ifdef RESTMEMORY_PROFILE}, Prof{$endif});
     end;
   end;
+{$ifdef RESTMEMORY_PROFILE}
+  finally
+    ProfileStep(Prof, rpDone);
+    Prof.TotalUs := Prof.LastUs - Prof.StartedUs;
+    Prof.Succeeded := result;
+    LastRestMemoryProfile := Prof;
+  end;
+{$endif}
 end;
 
 function TRestStorageInMemory.GetJsonValues(Stream: TStream; Expand: boolean;
