@@ -3472,43 +3472,91 @@ begin
       expected[i] := HTTP_SUCCESS;
     end;
     // Sparse traversal uses sorted live slots. Dense traversal keeps the
-    // contiguous C4 scan and reuses the clean prefix on all three passes.
-    for j := firstDirty to n - 1 do
+    // contiguous C4 pointer scan and reuses the clean prefix on all three passes.
+    // Choose traversal outside the hot loops. Keep callback checks and
+    // publication ordering identical in both paths.
+    if indexed then
     begin
-      if indexed then
-        p := @fValue[slots[j]]
-      else
-        p := @fValue[j];
-      b := pointer(PAnsiChar(p^) + off);
-      if IsAllFields(b^) then
+      for j := firstDirty to n - 1 do
       begin
-        i := batch.Count;
-        if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
-          exit;
-        if fTrackChangesCaptureChanged then
-          exit;
-        if i = length(expected) then
-          GrowExpected;
-        expected[i] := p^.IDValue;
+        p := @fValue[slots[j]];
+        b := pointer(PAnsiChar(p^) + off);
+        if IsAllFields(b^) then
+        begin
+          i := batch.Count;
+          if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
+            exit;
+          if fTrackChangesCaptureChanged then
+            exit;
+          if i = length(expected) then
+            GrowExpected;
+          expected[i] := p^.IDValue;
+        end;
+      end;
+    end
+    else
+    begin
+      p := pointer(fValue);
+      pEnd := p;
+      inc(pEnd, n);
+      inc(p, firstDirty);
+      while p <> pEnd do
+      begin
+        b := pointer(PAnsiChar(p^) + off);
+        if IsAllFields(b^) then
+        begin
+          i := batch.Count;
+          if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
+            exit;
+          if fTrackChangesCaptureChanged then
+            exit;
+          if i = length(expected) then
+            GrowExpected;
+          expected[i] := p^.IDValue;
+        end;
+        inc(p);
       end;
     end;
-    for j := firstDirty to n - 1 do
+    if indexed then
     begin
-      if indexed then
-        p := @fValue[slots[j]]
-      else
-        p := @fValue[j];
-      b := pointer(PAnsiChar(p^) + off);
-      if not IsZero(b^) and not IsAllFields(b^) then
+      for j := firstDirty to n - 1 do
       begin
-        i := batch.Count;
-        if batch.Update(p^, b^, true) <> i then
-          exit;
-        if fTrackChangesCaptureChanged then
-          exit;
-        if i = length(expected) then
-          GrowExpected;
-        expected[i] := HTTP_SUCCESS;
+        p := @fValue[slots[j]];
+        b := pointer(PAnsiChar(p^) + off);
+        if not IsZero(b^) and not IsAllFields(b^) then
+        begin
+          i := batch.Count;
+          if batch.Update(p^, b^, true) <> i then
+            exit;
+          if fTrackChangesCaptureChanged then
+            exit;
+          if i = length(expected) then
+            GrowExpected;
+          expected[i] := HTTP_SUCCESS;
+        end;
+      end;
+    end
+    else
+    begin
+      p := pointer(fValue);
+      pEnd := p;
+      inc(pEnd, n);
+      inc(p, firstDirty);
+      while p <> pEnd do
+      begin
+        b := pointer(PAnsiChar(p^) + off);
+        if not IsZero(b^) and not IsAllFields(b^) then
+        begin
+          i := batch.Count;
+          if batch.Update(p^, b^, true) <> i then
+            exit;
+          if fTrackChangesCaptureChanged then
+            exit;
+          if i = length(expected) then
+            GrowExpected;
+          expected[i] := HTTP_SUCCESS;
+        end;
+        inc(p);
       end;
     end;
     if fTrackChangesCaptureChanged or (batch.Count = 0) or
@@ -3528,14 +3576,27 @@ begin
     if fTrackChangesDeletedCount > 10000 then
       fTrackChangesDeleted := nil;
     fTrackChangesDeletedCount := 0;
-    for j := firstDirty to n - 1 do
+    if indexed then
     begin
-      if indexed then
-        p := @fValue[slots[j]]
-      else
-        p := @fValue[j];
-      b := pointer(PAnsiChar(p^) + off);
-      FillZero(b^);
+      for j := firstDirty to n - 1 do
+      begin
+        p := @fValue[slots[j]];
+        b := pointer(PAnsiChar(p^) + off);
+        FillZero(b^);
+      end;
+    end
+    else
+    begin
+      p := pointer(fValue);
+      pEnd := p;
+      inc(pEnd, n);
+      inc(p, firstDirty);
+      while p <> pEnd do
+      begin
+        b := pointer(PAnsiChar(p^) + off);
+        FillZero(b^);
+        inc(p);
+      end;
     end;
     if fDirtyIndexEnabled then
       DirtyIndexResetEpoch;
