@@ -2175,6 +2175,7 @@ end;
 function TRestStorageTOrm.InternalBatchDirectOne(Encoding: TRestBatchEncoding;
   RunTableIndex: integer; const Fields: TFieldBits; Sent: PUtf8Char): TID;
 var
+  parsedID: TID;
   rec: TOrm;
 begin
   // called a second time with the proper JSON array
@@ -2185,12 +2186,15 @@ begin
     if result <= 0 then
       exit; // invalid input
   end;
-  // same logic than EngineAdd/EngineUpdate but with no memory alloc
-  rec := NewOrmInstance; // faster fStoredClass.Create
+  // The parsed ID is not a successful AddOne result. Until AddOne returns
+  // a positive ID we still own rec, including on exceptions.
+  rec := NewOrmInstance;
   try
+    parsedID := result;
+    result := 0;
     if rec.FillFromArray(Fields, Sent) then
     begin
-      rec.IDValue := result;
+      rec.IDValue := parsedID;
       if Encoding = encPutHexID then
         if UpdateOne(rec, Fields, '') then // no SentData
           result := HTTP_SUCCESS
@@ -2201,7 +2205,7 @@ begin
         StorageLock(true
           {$ifdef DEBUGSTORAGELOCK}, 'InternalBatchDirectOne' {$endif});
         try
-          result := AddOne(rec, result > 0, ''); // no SentData
+          result := AddOne(rec, parsedID > 0, ''); // no SentData
         finally
           StorageUnLock;
         end;
@@ -5119,23 +5123,28 @@ begin
     exit;
   end;
   store := TOrmVirtualTableJson(Table).fStaticInMemory;
-  if cardinal(fCurrent) >= cardinal(store.fCount) then
-    result := false
-  else
-  begin
-    if aColumn = VIRTUAL_TABLE_ROWID_COLUMN then
-    begin
-      aResult.VType := ftInt64;
-      aResult.VInt64 := store.fValue[fCurrent].IDValue;
-    end
+  store.StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'VirtualColumn'{$endif});
+  try
+    if cardinal(fCurrent) >= cardinal(store.fCount) then
+      result := false
     else
-      with store.fStoredClassRecordProps.Fields do
-        if cardinal(aColumn) >= cardinal(Count) then
-          aResult.VType := ftNull
-        else
-          List[aColumn].GetFieldSqlVar(
-            store.fValue[fCurrent], aResult, fColumnTemp);
-    result := true;
+    begin
+      if aColumn = VIRTUAL_TABLE_ROWID_COLUMN then
+      begin
+        aResult.VType := ftInt64;
+        aResult.VInt64 := store.fValue[fCurrent].IDValue;
+      end
+      else
+        with store.fStoredClassRecordProps.Fields do
+          if cardinal(aColumn) >= cardinal(Count) then
+            aResult.VType := ftNull
+          else
+            List[aColumn].GetFieldSqlVar(
+              store.fValue[fCurrent], aResult, fColumnTemp);
+      result := true;
+    end;
+  finally
+    store.StorageUnlock;
   end;
 end;
 
@@ -5151,30 +5160,35 @@ begin
   store := TOrmVirtualTableJson(Table).fStaticInMemory;
   if store = nil then
     exit;
-  if store.fCount > 0 then
-    // if something to search in
-    if Prepared.IsWhereIDEquals(false) then
-    begin
-      // process WHERE ID=? statement
-      fMax := store.IDToIndex(Prepared.Where[0].Value.VInt64); // O(1) hash
-      if fMax >= 0 then
-        fCurrent := fMax; // ID found
-    end
-    else
-    begin
-      // loop all records in ID order by default
-      fMax := store.fCount - 1;
-      if Prepared.IsWhereOneFieldEquals then
-        with Prepared.Where[0] do
-          if Column in store.fStoredClassRecordProps.IsUniqueFieldsBits then
-          begin
-            store.fStoredClassRecordProps.Fields.List[Column].SetFieldSqlVar(
-              store.fSearchRec, Value);
-            fMax := store.fUniquePerField[Column].Find(store.fSearchRec);
-            if fMax >= 0 then
-              fCurrent := fMax; // value found with O(1) search
-          end;
-    end;
+  store.StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'VirtualSearch'{$endif});
+  try
+    if store.fCount > 0 then
+      // if something to search in
+      if Prepared.IsWhereIDEquals(false) then
+      begin
+        // process WHERE ID=? statement
+        fMax := store.IDToIndex(Prepared.Where[0].Value.VInt64); // O(1) hash
+        if fMax >= 0 then
+          fCurrent := fMax; // ID found
+      end
+      else
+      begin
+        // loop all records in ID order by default
+        fMax := store.fCount - 1;
+        if Prepared.IsWhereOneFieldEquals then
+          with Prepared.Where[0] do
+            if Column in store.fStoredClassRecordProps.IsUniqueFieldsBits then
+            begin
+              store.fStoredClassRecordProps.Fields.List[Column].SetFieldSqlVar(
+                store.fSearchRec, Value);
+              fMax := store.fUniquePerField[Column].Find(store.fSearchRec);
+              if fMax >= 0 then
+                fCurrent := fMax; // value found with O(1) search
+            end;
+      end;
+  finally
+    store.StorageUnlock;
+  end;
   result := true; // no DB error
 end;
 
@@ -5238,14 +5252,19 @@ begin
     begin
       if aRowID > 0 then
         rec.IDValue := aRowID;
-      fStaticInMemory.GetJsonValue(rec, false, ooInsert, json);
-      insertedRowID := fStaticInMemory.AddOne(rec, aRowID > 0, json);
-      if insertedRowID > 0 then
-      begin
-        if fStaticInMemory.Owner <> nil then
-          fStaticInMemory.Owner.CacheOrNil.NotifyAllFields(
-            fStaticInMemory.StoredClassProps.TableIndex, rec);
-        result := true;
+      fStaticInMemory.StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'VirtualInsert'{$endif});
+      try
+        fStaticInMemory.GetJsonValue(rec, false, ooInsert, json);
+        insertedRowID := fStaticInMemory.AddOne(rec, aRowID > 0, json);
+        if insertedRowID > 0 then
+        begin
+          result := true; // ownership transferred before cache notification
+          if fStaticInMemory.Owner <> nil then
+            fStaticInMemory.Owner.CacheOrNil.NotifyAllFields(
+              fStaticInMemory.StoredClassProps.TableIndex, rec);
+        end;
+      finally
+        fStaticInMemory.StorageUnlock;
       end;
     end;
   finally
@@ -5291,10 +5310,15 @@ begin
   begin
     if fStaticInMemory.Owner <> nil then
     begin
-      i := fStaticInMemory.IDToIndex(newRowID);
-      if i >= 0 then
-        fStaticInMemory.Owner.CacheOrNil.NotifyAllFields(
-          fStaticInMemory.StoredClassProps.TableIndex, fStaticInMemory.fValue[i]);
+      fStaticInMemory.StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'VirtualUpdateCache'{$endif});
+      try
+        i := fStaticInMemory.IDToIndex(newRowID);
+        if i >= 0 then
+          fStaticInMemory.Owner.CacheOrNil.NotifyAllFields(
+            fStaticInMemory.StoredClassProps.TableIndex, fStaticInMemory.fValue[i]);
+      finally
+        fStaticInMemory.StorageUnlock;
+      end;
     end;
     result := true;
   end;
