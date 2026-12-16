@@ -2399,8 +2399,10 @@ end;
 
 procedure TRestStorageInMemory.DirtyIndexRegister(aRec: TOrm);
 begin
-  // Bound maintenance and sort cost in dense epochs. Experimental 1/8 cutoff.
-  if (fDirtyIndexCount >= 64) and (fDirtyIndexCount >= fCount div 8) then
+  // Experimental crossover policy: 5% or 16K registrations, with a
+  // minimum of 64 before density fallback. These are counts, not unique IDs.
+  if (fDirtyIndexCount >= 16384) or
+     ((fDirtyIndexCount >= 64) and (fDirtyIndexCount >= fCount div 20)) then
   begin
     fDirtyIndexScan := true;
     exit;
