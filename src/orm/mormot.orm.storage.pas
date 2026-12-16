@@ -703,6 +703,12 @@ type
       read fHasher;
   end;
 
+  {$ifdef RESTMEMORY_FAULTS}
+  // Lab-only one-shot boundaries. No state or calls in normal builds.
+  TTrackingFault = (tfNone, tfRegister, tfDeleteReserve, tfUniqueRehash,
+    tfSlots, tfExpected, tfGrow, tfPrepare, tfWire);
+  {$endif RESTMEMORY_FAULTS}
+
   /// REST storage with direct access to a TOrmObjArray memory-stored table
   // - store the associated TOrm values in memory
   // - handle one TOrm per TRestStorageInMemory instance
@@ -780,6 +786,9 @@ type
       const Fields: TFieldBits): boolean;
     procedure DirtyIndexResetEpoch;
     procedure DirtyIndexRegister(aRec: TOrm);
+    {$ifdef RESTMEMORY_FAULTS}
+    procedure InjectTrackingFault(Point: TTrackingFault);
+    {$endif RESTMEMORY_FAULTS}
     procedure CheckCaptureWrite;
       {$ifdef HASINLINE}inline;{$endif}
     function ResolveDirtySlots(off: PtrInt; out slots: TIntegerDynArray): PtrInt;
@@ -794,6 +803,10 @@ type
     // clear the retained snapshot only on successful completion
     procedure CompleteTrackedChanges(Succeeded: boolean);
   public
+    {$ifdef RESTMEMORY_FAULTS}
+    // Arm only on a quiescent instance in the dedicated fault test.
+    TrackingFault: TTrackingFault;
+    {$endif RESTMEMORY_FAULTS}
     /// TRestOrmServer.Uri use it for Static.EngineList to by-pass virtual table
     // - overridden method to handle basic queries as handled by EngineList()
     function AdaptSqlForEngineList(var SQL: RawUtf8): boolean; override;
@@ -2398,6 +2411,17 @@ begin
     DirtyIndexRegister(aRec);
 end;
 
+{$ifdef RESTMEMORY_FAULTS}
+procedure TRestStorageInMemory.InjectTrackingFault(Point: TTrackingFault);
+begin
+  if TrackingFault = Point then
+  begin
+    TrackingFault := tfNone;
+    raise EOutOfMemory.Create('Lab injected tracking allocation failure');
+  end;
+end;
+{$endif RESTMEMORY_FAULTS}
+
 procedure TRestStorageInMemory.CheckCaptureWrite;
 begin
   if fTrackChangesCapturing then
@@ -2428,6 +2452,10 @@ begin
   // Mask was set first. Any failed allocation leaves a conservative scan epoch.
   fDirtyIndexScan := true;
   try
+    {$ifdef RESTMEMORY_FAULTS}
+    if fDirtyIndexCount = length(fDirtyIndexIDs) then
+      InjectTrackingFault(tfRegister);
+    {$endif RESTMEMORY_FAULTS}
     AddInt64(fDirtyIndexIDs, fDirtyIndexCount, aRec.IDValue);
     fDirtyIndexScan := false;
   except
@@ -2574,6 +2602,9 @@ begin
         if FieldBitGet(changed, f) then
         begin
           rebuilt[f] := fUnique[f].fHasher;
+          {$ifdef RESTMEMORY_FAULTS}
+          InjectTrackingFault(tfUniqueRehash);
+          {$endif RESTMEMORY_FAULTS}
           rebuilt[f].ForceReHash;
         end;
     finally
@@ -2677,7 +2708,12 @@ begin
       not Int64ScanExists(pointer(fTrackChangesDeleted), fTrackChangesDeletedCount, id);
     if queueDelete and
        (fTrackChangesDeletedCount = length(fTrackChangesDeleted)) then
+    begin
+      {$ifdef RESTMEMORY_FAULTS}
+      InjectTrackingFault(tfDeleteReserve);
+      {$endif RESTMEMORY_FAULTS}
       SetLength(fTrackChangesDeleted, NextGrow(fTrackChangesDeletedCount));
+    end;
     if fOwner <> nil then
       // notify BEFORE deletion
       fOwner.InternalUpdateEvent(oeDelete, fStoredClassProps.TableIndex,
@@ -3309,6 +3345,9 @@ var
   rec: TOrm;
   b: PFieldBits;
 begin
+  {$ifdef RESTMEMORY_FAULTS}
+  InjectTrackingFault(tfSlots);
+  {$endif RESTMEMORY_FAULTS}
   SetLength(slots, fDirtyIndexCount);
   n := 0;
   for j := 0 to fDirtyIndexCount - 1 do
@@ -3361,6 +3400,9 @@ var
       capacity := capacity * 2;
     if capacity > maxExpected then
       capacity := maxExpected;
+    {$ifdef RESTMEMORY_FAULTS}
+    InjectTrackingFault(tfGrow);
+    {$endif RESTMEMORY_FAULTS}
     SetLength(expected, capacity);
   end;
 begin
@@ -3404,6 +3446,9 @@ begin
     // Do not clear any dirty bits or deletion IDs until capture completes.
     if n > high(integer) - fTrackChangesDeletedCount then
       ERestStorage.RaiseUtf8('%.TrackChangesAndFlush: batch too large', [self]);
+    {$ifdef RESTMEMORY_FAULTS}
+    InjectTrackingFault(tfExpected);
+    {$endif RESTMEMORY_FAULTS}
     maxExpected := n + PtrInt(fTrackChangesDeletedCount);
     if indexed then
       SetLength(expected, maxExpected)
@@ -3461,6 +3506,9 @@ begin
       exit;
     if not indexed then
       SetLength(expected, batch.Count);
+    {$ifdef RESTMEMORY_FAULTS}
+    InjectTrackingFault(tfPrepare);
+    {$endif RESTMEMORY_FAULTS}
     if not batch.PrepareForSending(payload) or (payload = '') or
        fTrackChangesCaptureChanged then
       exit;
@@ -3500,6 +3548,9 @@ begin
   // The raw BatchSend parser may modify Data in-place. Never send the snapshot.
   inc(fTrackChangesGeneration); // also invalidate old tokens on copy failure
   wire := fTrackChangesUnresolvedData;
+  {$ifdef RESTMEMORY_FAULTS}
+  InjectTrackingFault(tfWire);
+  {$endif RESTMEMORY_FAULTS}
   UniqueString(wire);
   status := fTrackChangesPersistence.BatchSend(fStoredClass, wire, results,
     length(fTrackChangesExpected));
