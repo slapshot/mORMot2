@@ -3179,9 +3179,6 @@ var
   b: PFieldBits;
   i, maxExpected, firstDirty: PtrInt;
   p, pEnd: POrm;
-{$ifdef RESTMEMORY_PROFILE}
-  ResizeStartUs, ResizeEndUs: Int64;
-{$endif}
   procedure GrowExpected;
   var
     capacity: PtrInt;
@@ -3197,13 +3194,8 @@ var
       capacity := capacity * 2;
     if capacity > maxExpected then
       capacity := maxExpected;
-{$ifdef RESTMEMORY_PROFILE}
-    QueryPerformanceMicroSeconds(ResizeStartUs);
-{$endif}
     SetLength(expected, capacity);
 {$ifdef RESTMEMORY_PROFILE}
-    QueryPerformanceMicroSeconds(ResizeEndUs);
-    inc(Prof.ExpectedResizeUs, ResizeEndUs - ResizeStartUs);
     inc(Prof.ExpectedResizeCalls);
 {$endif}
 {$ifdef RESTMEMORY_PROFILE}
@@ -3251,25 +3243,16 @@ begin
         exit;
       end;
     end;
-{$ifdef RESTMEMORY_PROFILE}
-    ProfileStep(Prof, rpBatchSetup);
-{$endif}
     batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
     // Do not clear any dirty bits or deletion IDs until capture completes.
     maxExpected := PtrInt(fCount) + PtrInt(fTrackChangesDeletedCount);
     // Deletion count is known; reserve further entries only on demand.
-{$ifdef RESTMEMORY_PROFILE}
-    QueryPerformanceMicroSeconds(ResizeStartUs);
-{$endif}
     SetLength(expected, fTrackChangesDeletedCount);
 {$ifdef RESTMEMORY_PROFILE}
-    QueryPerformanceMicroSeconds(ResizeEndUs);
-    inc(Prof.ExpectedResizeUs, ResizeEndUs - ResizeStartUs);
     inc(Prof.ExpectedResizeCalls);
 {$endif}
 {$ifdef RESTMEMORY_PROFILE}
     Prof.ExpectedCapacity := length(expected);
-    ProfileStep(Prof, rpDelete);
 {$endif}
     for i := 0 to fTrackChangesDeletedCount - 1 do
     begin
@@ -3277,9 +3260,6 @@ begin
         exit;
       expected[i] := HTTP_SUCCESS;
     end;
-{$ifdef RESTMEMORY_PROFILE}
-    ProfileStep(Prof, rpAdd);
-{$endif}
     p := pointer(fValue);
     pEnd := p;
     inc(pEnd, fCount);
@@ -3303,7 +3283,6 @@ begin
 {$ifdef RESTMEMORY_PROFILE}
     Prof.AddVisits := fCount - firstDirty;
     Prof.Added := batch.Count - Prof.Deleted;
-    ProfileStep(Prof, rpUpdate);
 {$endif}
     p := pointer(fValue);
     // The clean prefix was verified under this same lock.
@@ -3326,27 +3305,20 @@ begin
 {$ifdef RESTMEMORY_PROFILE}
     Prof.UpdateVisits := fCount - firstDirty;
     Prof.Updated := batch.Count - Prof.Deleted - Prof.Added;
-    ProfileStep(Prof, rpFinalize);
 {$endif}
     if batch.Count = 0 then
     begin
       result := true;
       exit;
     end;
-{$ifdef RESTMEMORY_PROFILE}
-    QueryPerformanceMicroSeconds(ResizeStartUs);
-{$endif}
     SetLength(expected, batch.Count);
 {$ifdef RESTMEMORY_PROFILE}
-    QueryPerformanceMicroSeconds(ResizeEndUs);
-    inc(Prof.ExpectedResizeUs, ResizeEndUs - ResizeStartUs);
     inc(Prof.ExpectedResizeCalls);
 {$endif}
     if not batch.PrepareForSending(payload) or (payload = '') then
       exit;
 {$ifdef RESTMEMORY_PROFILE}
     Prof.PayloadBytes := length(payload);
-    ProfileStep(Prof, rpPublish);
 {$endif}
     // Publish the full owned snapshot BEFORE clearing the captured work.
     fTrackChangesUnresolvedData := payload;
@@ -3354,9 +3326,6 @@ begin
     if fTrackChangesDeletedCount > 10000 then
       fTrackChangesDeleted := nil;
     fTrackChangesDeletedCount := 0;
-{$ifdef RESTMEMORY_PROFILE}
-    ProfileStep(Prof, rpClear);
-{$endif}
     p := pointer(fValue);
     // The same prefix is still clean: StorageLock has not been released.
     inc(p, firstDirty);
@@ -3399,14 +3368,10 @@ begin
   UniqueString(wire);
 {$ifdef RESTMEMORY_PROFILE}
   Prof.PayloadBytes := length(wire);
-  ProfileStep(Prof, rpSend);
 {$endif}
   inc(fTrackChangesGeneration); // each send gets a fresh resolution token
   status := fTrackChangesPersistence.BatchSend(fStoredClass, wire, results,
     length(fTrackChangesExpected));
-{$ifdef RESTMEMORY_PROFILE}
-  ProfileStep(Prof, rpValidate);
-{$endif}
   if (status = HTTP_SUCCESS) and
      (length(results) = length(fTrackChangesExpected)) then
   begin
