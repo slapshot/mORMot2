@@ -775,6 +775,9 @@ type
     function GetJsonValues(Stream: TStream; Expand: boolean;
       Stmt: TSelectStatement): PtrInt;
   private
+    // A successful replacement takes ownership and sets Candidate to nil.
+    function ReplaceUniqueRow(Index: PtrInt; var Candidate: TOrm;
+      const Fields: TFieldBits): boolean;
     procedure DirtyIndexResetEpoch;
     procedure DirtyIndexRegister(aRec: TOrm);
     function CaptureIndexedChanges(off: PtrInt; var batch: TRestBatch;
@@ -2491,11 +2494,11 @@ begin
     ERestStorage.RaiseUtf8('%.AddOne % failed', [self, Rec]); // paranoid
   result := Rec.IDValue; // success
   fModified := true;
-  if (fOwner <> nil) then
-    fOwner.InternalUpdateEvent(
-      oeAdd, fStoredClassProps.TableIndex, result, SentData, nil, Rec);
   if fTrackChangesFieldBitsOffset <> 0 then
     InternalTrackChangeUpdated(Rec, ALL_FIELDS); // ALL_FIELDS means Add()
+  if fOwner <> nil then
+    fOwner.InternalUpdateEvent(
+      oeAdd, fStoredClassProps.TableIndex, result, SentData, nil, Rec);
 end;
 
 function TRestStorageInMemory.UniqueFieldsUpdateOK(aRec: TOrm;
@@ -2519,6 +2522,56 @@ begin
           exit;
         end;
       end;
+  result := true;
+end;
+
+function TRestStorageInMemory.ReplaceUniqueRow(Index: PtrInt;
+  var Candidate: TOrm; const Fields: TFieldBits): boolean;
+var
+  old: TOrm;
+  f: PtrInt;
+  changed: TFieldBits;
+  rebuilt: array of TDynArrayHasher;
+begin
+  result := false;
+  old := fValue[Index];
+  Candidate.IDValue := old.IDValue;
+  if not UniqueFieldsUpdateOK(Candidate, Index, @Fields) then
+    exit;
+  // CreateCopy only copied ORM properties. The unpublished tracking field
+  // belongs to the resident identity, including any still unsent Add.
+  if fTrackChangesFieldBitsOffset <> 0 then
+    PFieldBits(PAnsiChar(Candidate) + fTrackChangesFieldBitsOffset)^ :=
+      PFieldBits(PAnsiChar(old) + fTrackChangesFieldBitsOffset)^;
+  FillZero(changed);
+  for f := 0 to high(fUnique) do
+    with fUnique[f] do
+      if FieldBitGet(Fields, PropInfo.PropertyIndex) and
+         (PropInfo.CompareValue(old, Candidate, CaseInsensitive) <> 0) then
+        FieldBitSet(changed, f);
+  if not IsZero(changed) then
+  begin
+    // Rebuild only changed keys. ForceReHash allocates a fresh hash table.
+    // Keep the original tables and resident until all allocations succeed.
+    SetLength(rebuilt, length(fUnique));
+    fValue[Index] := Candidate;
+    try
+      for f := 0 to high(fUnique) do
+        if FieldBitGet(changed, f) then
+        begin
+          rebuilt[f] := fUnique[f].fHasher;
+          rebuilt[f].ForceReHash;
+        end;
+    finally
+      fValue[Index] := old;
+    end;
+    for f := 0 to high(fUnique) do
+      if FieldBitGet(changed, f) then
+        fUnique[f].fHasher := rebuilt[f];
+  end;
+  fValue[Index] := Candidate;
+  Candidate := nil;
+  old.Free;
   result := true;
 end;
 
@@ -2595,6 +2648,7 @@ var
   f: PtrInt;
   id: TID;
   rec: TOrm;
+  queueDelete: boolean;
 begin
   if fDirtyIndexCapturing then
     ERestStorage.RaiseUtf8('%.DeleteOne: source mutation during indexed capture', [self]);
@@ -2604,8 +2658,13 @@ begin
   begin
     rec := fValue[aIndex];
     id := rec.IDValue;
-    if id = fMaxID then
-      fMaxID := 0; // recompute
+    // Reserve before notifying or destroying the resident. No allocation
+    // in the actual append after removal under the same lock.
+    queueDelete := (fTrackChangesFieldBitsOffset <> 0) and
+      not Int64ScanExists(pointer(fTrackChangesDeleted), fTrackChangesDeletedCount, id);
+    if queueDelete and
+       (fTrackChangesDeletedCount = length(fTrackChangesDeleted)) then
+      SetLength(fTrackChangesDeleted, NextGrow(fTrackChangesDeletedCount));
     if fOwner <> nil then
       // notify BEFORE deletion
       fOwner.InternalUpdateEvent(oeDelete, fStoredClassProps.TableIndex,
@@ -2616,13 +2675,10 @@ begin
           [self, aIndex, fUnique[f].PropInfo.Name]);
     if fValues.FindHashedAndDelete(rec) <> aIndex then
       ERestStorage.RaiseUtf8('%.DeleteOne(%) failed', [self, aIndex]);
-    if fMaxID = 0 then
+    if id = fMaxID then
       fMaxID := FindMaxID(pointer(fValue), fCount);
-    if (fTrackChangesFieldBitsOffset <> 0) and
-       not Int64ScanExists(pointer(fTrackChangesDeleted), fTrackChangesDeletedCount, id) then
+    if queueDelete then
       AddInt64(fTrackChangesDeleted, fTrackChangesDeletedCount, id);
-      // note: any previous Add/Update are deleted with rec since TrackChanges
-      // is part of it - no need to manually clean them
     fModified := true;
     result := true;
   end;
@@ -2643,17 +2699,16 @@ begin
   try
     for i := 0 to n do
     begin
-      if IDs[i] = fMaxID then
-        fMaxID := 0; // force recompute
       ndx[i] := IDToIndex(IDs[i]);
       if ndx[i] < 0 then
         exit;
     end;
-    QuickSortInteger(pointer(ndx), 0, n); // slightly faster in reverse order
+    if n > 0 then
+      QuickSortInteger(pointer(ndx), 0, n);
     for i := n downto 0 do
-      DeleteOne(ndx[i]);
-    if fMaxID = 0 then
-      fMaxID := FindMaxID(pointer(fValue), fCount);
+      if (i = n) or (ndx[i] <> ndx[i + 1]) then
+        if not DeleteOne(ndx[i]) then
+          exit;
     result := true;
   finally
     StorageUnLock;
@@ -3111,8 +3166,10 @@ begin
       ERestStorage.RaiseUtf8('%.TrackChanges: unresolved flush', [self]);
     if Persistence <> nil then
     begin
-      if (FieldBitsOffset = nil) or
-         (PtrUInt(FieldBitsOffset) > PtrUInt(fStoredClass.InstanceSize)) then
+      if (PtrUInt(FieldBitsOffset) < PtrUInt(TOrm.InstanceSize)) or
+         (PtrUInt(FieldBitsOffset) > PtrUInt(fStoredClass.InstanceSize)) or
+         (PtrUInt(FieldBitsOffset) + SizeOf(TFieldBits) >
+           PtrUInt(fStoredClass.InstanceSize)) then
         ERestStorage.RaiseUtf8('%.TrackChanges(%)', [self, FieldBitsOffset]);
       Persistence.Model.GetTableIndexExisting(fStoredClass);
       fTrackChangesFieldBitsOffset := PtrUInt(FieldBitsOffset);
@@ -4462,6 +4519,12 @@ begin
     begin
       rec := match.List[i];
       P.SetValueVar(rec, SetValueString, SetValueWasString);
+      if fTrackChangesFieldBitsOffset <> 0 then
+      begin
+        FillZero(upd);
+        FieldBitSet(upd, P.PropertyIndex); // SET property, even for WHERE ID
+        InternalTrackChangeUpdated(rec, upd);
+      end;
       if fOwner <> nil then
       begin
         if {%H-}SetValueJson = '' then
@@ -4469,14 +4532,7 @@ begin
         fOwner.InternalUpdateEvent(oeUpdate, fStoredClassProps.TableIndex,
           rec.IDValue, SetValueJson, nil, nil);
       end;
-      if (fTrackChangesFieldBitsOffset <> 0) and
-         (ndx <> 0) then
-      begin
-        FillZero(upd);
-        FieldBitSet(upd, ndx - 1);
-        InternalTrackChangeUpdated(rec, upd);
-      end;
-  end;
+    end;
     fModified := true;
     result := true;
   finally
@@ -4511,27 +4567,29 @@ begin
       exit;
     if fUnique <> nil then
     begin
-      // use temp rec to ensure no collision when updated Unique field
-      rec := fValue[i].CreateCopy;       // copy since can be a partial update
-      rec.FillFrom(SentData, @modified); // overwrite updated properties
-      if not UniqueFieldsUpdateOK(rec, i, @modified) then
-      begin
+      rec := fValue[i].CreateCopy;
+      try
+        rec.FillFrom(SentData, @modified);
+        if not ReplaceUniqueRow(i, rec, modified) then
+          exit;
+      finally
         rec.Free;
-        exit;
       end;
-      fValue[i].Free;   // avoid memory leak
-      fValue[i] := rec; // replace item in list
     end
     else
-      // direct in-place (partial) update
-      fValue[i].FillFrom(SentData, @modified);
+      // FillFrom accepts ID/RowID. The update address is authoritative.
+      try
+        fValue[i].FillFrom(SentData, @modified);
+      finally
+        fValue[i].IDValue := ID;
+      end;
     fModified := true;
     result := true;
+    if fTrackChangesFieldBitsOffset <> 0 then
+      InternalTrackChangeUpdated(fValue[i], modified);
     if fOwner <> nil then
       fOwner.InternalUpdateEvent(oeUpdate, fStoredClassProps.TableIndex,
         ID, SentData, nil, nil);
-    if fTrackChangesFieldBitsOffset <> 0 then
-      InternalTrackChangeUpdated(fValue[i], modified);
   finally
     StorageUnLock;
   end;
@@ -4541,7 +4599,7 @@ function TRestStorageInMemory.UpdateOne(Rec: TOrm; const Fields: TFieldBits;
   const SentData: RawUtf8): boolean;
 var
   i, f: PtrInt;
-  dest: TOrm;
+  dest, candidate: TOrm;
   nfo: TOrmPropInfoList;
 begin
   result := false;
@@ -4557,21 +4615,35 @@ begin
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, Rec.IDValue, oeUpdate) then
       exit;
-    if (fUnique <> nil) and
-       not UniqueFieldsUpdateOK(Rec, i, @Fields) then
-      exit;
     dest := fValue[i];
     nfo := fStoredClassRecordProps.Fields;
-    for f := 0 to nfo.Count - 1 do
-      if FieldBitGet(Fields, f) then
-        nfo.List[f].CopyValue(Rec, dest);
+    candidate := nil;
+    try
+      if (fUnique <> nil) and (dest <> Rec) and
+         not IsZero(Fields * fStoredClassRecordProps.IsUniqueFieldsBits) then
+      begin
+        candidate := dest.CreateCopy;
+        dest := candidate;
+      end;
+      for f := 0 to nfo.Count - 1 do
+        if FieldBitGet(Fields, f) then
+          nfo.List[f].CopyValue(Rec, dest);
+      if (candidate <> nil) and not ReplaceUniqueRow(i, candidate, Fields) then
+        exit;
+    finally
+      candidate.Free;
+    end;
     fModified := true;
     result := true;
+    if fTrackChangesFieldBitsOffset <> 0 then
+      // ALL_FIELDS is reserved for pending inserts in the resident mask.
+      if IsAllFields(Fields) then
+        InternalTrackChangeUpdated(dest, fStoredClassRecordProps.CopiableFieldsBits)
+      else
+        InternalTrackChangeUpdated(dest, Fields);
     if fOwner <> nil then
       fOwner.InternalUpdateEvent(oeUpdate, fStoredClassProps.TableIndex,
-        Rec.IDValue, SentData, nil, nil);
-    if fTrackChangesFieldBitsOffset <> 0 then
-      InternalTrackChangeUpdated(dest, Fields);
+        dest.IDValue, SentData, nil, nil);
   finally
     StorageUnLock;
   end;
@@ -4596,16 +4668,14 @@ begin
       exit;
     if fUnique <> nil then
     begin
-      // use temp rec to ensure no collision when updated Unique field
-      rec := fValue[i].CreateCopy; // copy since can be a partial update
-      if not rec.SetFieldSqlVars(Values) or
-         not UniqueFieldsUpdateOK(rec, i, nil) then
-      begin
+      rec := fValue[i].CreateCopy;
+      try
+        if not rec.SetFieldSqlVars(Values) or
+           not ReplaceUniqueRow(i, rec, fStoredClassRecordProps.CopiableFieldsBits) then
+          exit;
+      finally
         rec.Free;
-        exit;
       end;
-      fValue[i].Free; // avoid memory leak
-      fValue[i] := rec;
     end
     else
       // direct in-place (partial) update
@@ -4613,12 +4683,12 @@ begin
         exit;
     fModified := true;
     result := true;
-    if fOwner <> nil then
-      fOwner.InternalUpdateEvent(oeUpdate, fStoredClassProps.TableIndex,
-        ID, '', nil, fValue[i]);
     if fTrackChangesFieldBitsOffset <> 0 then
       InternalTrackChangeUpdated(fValue[i],
                                  fStoredClassRecordProps.CopiableFieldsBits);
+    if fOwner <> nil then
+      fOwner.InternalUpdateEvent(oeUpdate, fStoredClassProps.TableIndex,
+        ID, '', nil, fValue[i]);
   finally
     StorageUnLock;
   end;
@@ -4693,11 +4763,11 @@ begin
     if (fOwner <> nil) or
        (fTrackChangesFieldBitsOffset <> 0)  then
       fStoredClassRecordProps.FieldBitsFromBlobField(BlobField, upd);
+    if fTrackChangesFieldBitsOffset <> 0 then
+      InternalTrackChangeUpdated(fValue[i], upd);
     if fOwner <> nil then
       fOwner.InternalUpdateEvent(oeUpdateBlob, fStoredClassProps.TableIndex,
         aID, '', @upd, nil);
-    if fTrackChangesFieldBitsOffset <> 0 then
-      InternalTrackChangeUpdated(fValue[i], upd);
     fModified := true;
     result := true;
   finally
@@ -4724,12 +4794,12 @@ begin
           exit;
         for f := 0 to high(BlobFields) do
           BlobFields[f].CopyValue(Value, fValue[i]);
-        if fOwner <> nil then
-          fOwner.InternalUpdateEvent(oeUpdateBlob, fStoredClassProps.TableIndex,
-            Value.IDValue, '', @fStoredClassRecordProps.FieldBits[oftBlob], nil);
         if fTrackChangesFieldBitsOffset <> 0 then
           InternalTrackChangeUpdated(
             fValue[i], fStoredClassRecordProps.FieldBits[oftBlob]);
+        if fOwner <> nil then
+          fOwner.InternalUpdateEvent(oeUpdateBlob, fStoredClassProps.TableIndex,
+            Value.IDValue, '', @fStoredClassRecordProps.FieldBits[oftBlob], nil);
         fModified := true;
         result := true;
       finally
