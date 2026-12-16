@@ -748,7 +748,7 @@ type
     fDirtyIndexIDs: TInt64DynArray;
     fDirtyIndexCount: integer;
     fDirtyIndexEnabled, fDirtyIndexScan: boolean;
-    fDirtyIndexCapturing, fDirtyIndexCaptureChanged: boolean;
+    fTrackChangesCapturing, fTrackChangesCaptureChanged: boolean;
     // One retained, immutable serialized batch; separate from current dirty work.
     fTrackChangesUnresolvedData: RawUtf8;
     fTrackChangesExpected: TIDDynArray;
@@ -780,9 +780,9 @@ type
       const Fields: TFieldBits): boolean;
     procedure DirtyIndexResetEpoch;
     procedure DirtyIndexRegister(aRec: TOrm);
-    function CaptureIndexedChanges(off: PtrInt; var batch: TRestBatch;
-      var expected: TIDDynArray; var payload: RawUtf8;
-      out Captured: boolean): boolean;
+    procedure CheckCaptureWrite;
+      {$ifdef HASINLINE}inline;{$endif}
+    function ResolveDirtySlots(off: PtrInt; out slots: TIntegerDynArray): PtrInt;
     // capture owns the lock, caller owns batch and managed buffers
     // true with Captured=false means a successful no-op
     function CaptureTrackedChanges(off: PtrInt; var batch: TRestBatch;
@@ -1051,11 +1051,15 @@ type
     /// after TrackChanges, refresh a TOrm manually updated in-place
     // - if Fields is [], then simple fields are marked as updated
     procedure TrackChangeUpdated(aRec: TOrm; const Fields: array of PUtf8Char); overload;
-    /// Experimental opt-in: all resident dirty masks must be maintained through
-    // - tracking APIs under the existing StorageLock contract; no raw mask writes
-    // - enable only with active TrackChanges; reconfiguration disables the index
-    // - callbacks during capture must not mutate the source; dense epochs scan
-    // - default is false: legacy direct access semantics are unchanged
+    /// experimental opt-in for sparse changes, disabled by default
+    // - call only after TrackChanges with a dedicated zeroed, unpublished mask
+    // - hold StorageLock for borrowed residents and low-level writes, including
+    // TrackChangeUpdated after each manual edit and before unlocking
+    // - never write raw masks, IDs or unique keys through a borrowed reference
+    // - callbacks may not mutate the source during capture, even in scan mode
+    // - flush and reconcile before load/drop or switching persistence; these
+    // operations do not synthesize destination deletes or track loaded records
+    // - enabling over existing rows scans once; TrackChanges disables the index
     procedure TrackChangesUseDirtyIndex(Enabled: boolean);
     /// diagnostic state of the experimental index (pending IDs may be stale)
     function TrackChangesDirtyIndexState(out Pending: integer;
@@ -2374,11 +2378,13 @@ var
   registerID: boolean;
 begin
   b := pointer(PAnsiChar(aRec) + fTrackChangesFieldBitsOffset);
+  // A direct edit can precede its notification. Keep the edit and abort
+  // this capture, even if the callback has changed an already visited row.
+  if fTrackChangesCapturing then
+    fTrackChangesCaptureChanged := true;
   registerID := false;
   if fDirtyIndexEnabled then
   begin
-    if fDirtyIndexCapturing then
-      fDirtyIndexCaptureChanged := true;
     // AddOne may receive an already marked instance; register full masks too.
     registerID := not fDirtyIndexScan and not IsZero(Fields) and
       (IsZero(b^) or IsAllFields(Fields));
@@ -2390,6 +2396,15 @@ begin
   {$ifend}
   if registerID then
     DirtyIndexRegister(aRec);
+end;
+
+procedure TRestStorageInMemory.CheckCaptureWrite;
+begin
+  if fTrackChangesCapturing then
+  begin
+    fTrackChangesCaptureChanged := true;
+    ERestStorage.RaiseUtf8('%.source mutation during capture', [self]);
+  end;
 end;
 
 procedure TRestStorageInMemory.DirtyIndexResetEpoch;
@@ -2442,8 +2457,7 @@ begin
   if (self = nil) or
      (Rec = nil) then
     exit;
-  if fDirtyIndexCapturing then
-    ERestStorage.RaiseUtf8('%.AddOne: source mutation during indexed capture', [self]);
+  CheckCaptureWrite;
   // ensure no duplicated ID or unique field
   for f := 0 to length(fUnique) - 1 do
   begin
@@ -2650,8 +2664,7 @@ var
   rec: TOrm;
   queueDelete: boolean;
 begin
-  if fDirtyIndexCapturing then
-    ERestStorage.RaiseUtf8('%.DeleteOne: source mutation during indexed capture', [self]);
+  CheckCaptureWrite;
   if cardinal(aIndex) >= cardinal(fCount) then
     result := false
   else
@@ -2697,6 +2710,7 @@ begin
   dec(n);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineDeleteWhere' {$endif});
   try
+    CheckCaptureWrite;
     for i := 0 to n do
     begin
       ndx[i] := IDToIndex(IDs[i]);
@@ -3148,6 +3162,8 @@ begin
     exit;
   StorageLock(WillModifyContent {$ifdef DEBUGSTORAGELOCK}, 'ForEach' {$endif});
   try
+    if WillModifyContent then
+      CheckCaptureWrite;
     for i := 0 to fCount - 1 do
       OnEachProcess(Dest, fValue[i], i);
   finally
@@ -3286,17 +3302,13 @@ end;
 
 // Called only under the capture lock. Resolve stable IDs to current slots,
 // sort/deduplicate to preserve original array order, and keep masks authoritative.
-function TRestStorageInMemory.CaptureIndexedChanges(off: PtrInt;
-  var batch: TRestBatch; var expected: TIDDynArray; var payload: RawUtf8;
-  out Captured: boolean): boolean;
+function TRestStorageInMemory.ResolveDirtySlots(off: PtrInt;
+  out slots: TIntegerDynArray): PtrInt;
 var
-  slots: TIntegerDynArray;
-  j, n, k, ndx, i: PtrInt;
+  j, n, ndx: PtrInt;
   rec: TOrm;
   b: PFieldBits;
 begin
-  result := false;
-  Captured := false;
   SetLength(slots, fDirtyIndexCount);
   n := 0;
   for j := 0 to fDirtyIndexCount - 1 do
@@ -3315,84 +3327,13 @@ begin
   if n > 1 then
     QuickSortInteger(pointer(slots), 0, n - 1);
   // Delete/reinsert or repeated full-mask marking can duplicate IDs.
-  k := 0;
+  result := 0;
   for j := 0 to n - 1 do
-    if (k = 0) or (slots[j] <> slots[k - 1]) then
+    if (result = 0) or (slots[j] <> slots[result - 1]) then
     begin
-      slots[k] := slots[j];
-      inc(k);
+      slots[result] := slots[j];
+      inc(result);
     end;
-  if (k = 0) and (fTrackChangesDeletedCount = 0) then
-  begin
-    DirtyIndexResetEpoch;
-    result := true;
-    exit;
-  end;
-  fDirtyIndexCapturing := true;
-  fDirtyIndexCaptureChanged := false;
-  try
-    batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
-    SetLength(expected, k + PtrInt(fTrackChangesDeletedCount));
-    for j := 0 to fTrackChangesDeletedCount - 1 do
-    begin
-      if batch.Delete(fTrackChangesDeleted[j]) <> j then
-        exit;
-      if fDirtyIndexCaptureChanged then
-        exit;
-      expected[j] := HTTP_SUCCESS;
-    end;
-    for j := 0 to k - 1 do
-    begin
-      rec := fValue[slots[j]];
-      b := pointer(PAnsiChar(rec) + off);
-      if IsAllFields(b^) then
-      begin
-        i := batch.Count;
-        if batch.Add(rec, true, true, ALL_FIELDS, true) <> i then
-          exit;
-        if fDirtyIndexCaptureChanged then
-          exit;
-        expected[i] := rec.IDValue;
-      end;
-    end;
-    for j := 0 to k - 1 do
-    begin
-      rec := fValue[slots[j]];
-      b := pointer(PAnsiChar(rec) + off);
-      if not IsZero(b^) and not IsAllFields(b^) then
-      begin
-        i := batch.Count;
-        if batch.Update(rec, b^, true) <> i then
-          exit;
-        if fDirtyIndexCaptureChanged then
-          exit;
-        expected[i] := HTTP_SUCCESS;
-      end;
-    end;
-    if fDirtyIndexCaptureChanged or (batch.Count <> length(expected)) then
-      exit;
-    if not batch.PrepareForSending(payload) or (payload = '') then
-      exit;
-    if fDirtyIndexCaptureChanged then
-      exit;
-    // Identical recovery boundary to the scan implementation.
-    fTrackChangesUnresolvedData := payload;
-    fTrackChangesExpected := expected;
-    if fTrackChangesDeletedCount > 10000 then
-      fTrackChangesDeleted := nil;
-    fTrackChangesDeletedCount := 0;
-    for j := 0 to k - 1 do
-    begin
-      b := pointer(PAnsiChar(fValue[slots[j]]) + off);
-      FillZero(b^);
-    end;
-    DirtyIndexResetEpoch;
-    Captured := true;
-    result := true;
-  finally
-    fDirtyIndexCapturing := false;
-    fDirtyIndexCaptureChanged := false;
-  end;
 end;
 
 function TRestStorageInMemory.CaptureTrackedChanges(off: PtrInt;
@@ -3400,8 +3341,11 @@ function TRestStorageInMemory.CaptureTrackedChanges(off: PtrInt;
   out Captured: boolean): boolean;
 var
   b: PFieldBits;
-  i, maxExpected, firstDirty: PtrInt;
+  i, j, maxExpected, firstDirty, n: PtrInt;
   p, pEnd: POrm;
+  slots: TIntegerDynArray;
+  indexed: boolean;
+
   procedure GrowExpected;
   var
     capacity: PtrInt;
@@ -3424,93 +3368,101 @@ begin
   Captured := false;
   StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesCapture'{$endif});
   try
-    if fDirtyIndexEnabled and not fDirtyIndexScan then
-    begin
-      result := CaptureIndexedChanges(off, batch, expected, payload, Captured);
-      exit;
-    end;
-    // With no deletions, discover the first dirty row before allocating.
-    // Under this same lock, no capture callback has run yet.
+    // StorageLock is recursive. Guard *both* traversals until publication.
+    fTrackChangesCapturing := true;
+    fTrackChangesCaptureChanged := false;
+    indexed := fDirtyIndexEnabled and not fDirtyIndexScan;
     firstDirty := 0;
-    if fTrackChangesDeletedCount = 0 then
+    if indexed then
+      n := ResolveDirtySlots(off, slots)
+    else
     begin
-      p := pointer(fValue);
-      pEnd := p;
-      inc(pEnd, fCount);
-      while p <> pEnd do
+      n := fCount;
+      if fTrackChangesDeletedCount = 0 then
       begin
-        b := pointer(PAnsiChar(p^) + off);
-        if not IsZero(b^) then
-          break;
-        inc(p);
-        inc(firstDirty);
-      end;
-      if p = pEnd then
-      begin
-        if fDirtyIndexEnabled then
-          DirtyIndexResetEpoch;
-        result := true;
-        exit;
+        p := pointer(fValue);
+        pEnd := p;
+        inc(pEnd, n);
+        while p <> pEnd do
+        begin
+          b := pointer(PAnsiChar(p^) + off);
+          if not IsZero(b^) then
+            break;
+          inc(p);
+          inc(firstDirty);
+        end;
       end;
     end;
-    batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
-    // Do not clear any dirty bits or deletion IDs until capture completes.
-    maxExpected := PtrInt(fCount) + PtrInt(fTrackChangesDeletedCount);
-    // Deletion count is known; reserve further entries only on demand.
-    SetLength(expected, fTrackChangesDeletedCount);
-    for i := 0 to fTrackChangesDeletedCount - 1 do
-    begin
-      if batch.Delete(fTrackChangesDeleted[i]) <> i then
-        exit;
-      expected[i] := HTTP_SUCCESS;
-    end;
-    p := pointer(fValue);
-    pEnd := p;
-    inc(pEnd, fCount);
-    // Reuse the clean-prefix discovery for the Add pass only.
-    // With deletions firstDirty is zero, preserving the original scan.
-    inc(p, firstDirty);
-    while p <> pEnd do
-    begin
-      b := pointer(PAnsiChar(p^) + off);
-      if IsAllFields(b^) then
-      begin
-        i := batch.Count;
-        if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
-          exit;
-        if i = length(expected) then
-          GrowExpected;
-        expected[i] := p^.IDValue;
-      end;
-      inc(p);
-    end;
-    p := pointer(fValue);
-    // The clean prefix was verified under this same lock.
-    // Reuse it for partial updates, not only the Add discovery pass.
-    inc(p, firstDirty);
-    while p <> pEnd do
-    begin
-      b := pointer(PAnsiChar(p^) + off);
-      if not IsZero(b^) and not IsAllFields(b^) then
-      begin
-        i := batch.Count;
-        if batch.Update(p^, b^, true) <> i then
-          exit;
-        if i = length(expected) then
-          GrowExpected;
-        expected[i] := HTTP_SUCCESS;
-      end;
-      inc(p);
-    end;
-    if batch.Count = 0 then
+    if (firstDirty = n) and (fTrackChangesDeletedCount = 0) then
     begin
       if fDirtyIndexEnabled then
         DirtyIndexResetEpoch;
       result := true;
       exit;
     end;
-    SetLength(expected, batch.Count);
-    if not batch.PrepareForSending(payload) or (payload = '') then
+    batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
+    // Do not clear any dirty bits or deletion IDs until capture completes.
+    if n > high(integer) - fTrackChangesDeletedCount then
+      ERestStorage.RaiseUtf8('%.TrackChangesAndFlush: batch too large', [self]);
+    maxExpected := n + PtrInt(fTrackChangesDeletedCount);
+    if indexed then
+      SetLength(expected, maxExpected)
+    else
+      SetLength(expected, fTrackChangesDeletedCount);
+    for i := 0 to fTrackChangesDeletedCount - 1 do
+    begin
+      if (batch.Delete(fTrackChangesDeleted[i]) <> i) or
+         fTrackChangesCaptureChanged then
+        exit;
+      expected[i] := HTTP_SUCCESS;
+    end;
+    // Sparse traversal uses sorted live slots. Dense traversal keeps the
+    // contiguous C4 scan and reuses the clean prefix on all three passes.
+    for j := firstDirty to n - 1 do
+    begin
+      if indexed then
+        p := @fValue[slots[j]]
+      else
+        p := @fValue[j];
+      b := pointer(PAnsiChar(p^) + off);
+      if IsAllFields(b^) then
+      begin
+        i := batch.Count;
+        if batch.Add(p^, true, true, ALL_FIELDS, true) <> i then
+          exit;
+        if fTrackChangesCaptureChanged then
+          exit;
+        if i = length(expected) then
+          GrowExpected;
+        expected[i] := p^.IDValue;
+      end;
+    end;
+    for j := firstDirty to n - 1 do
+    begin
+      if indexed then
+        p := @fValue[slots[j]]
+      else
+        p := @fValue[j];
+      b := pointer(PAnsiChar(p^) + off);
+      if not IsZero(b^) and not IsAllFields(b^) then
+      begin
+        i := batch.Count;
+        if batch.Update(p^, b^, true) <> i then
+          exit;
+        if fTrackChangesCaptureChanged then
+          exit;
+        if i = length(expected) then
+          GrowExpected;
+        expected[i] := HTTP_SUCCESS;
+      end;
+    end;
+    if fTrackChangesCaptureChanged or (batch.Count = 0) or
+       (indexed and (batch.Count <> maxExpected)) then
+      exit;
+    if not indexed then
+      SetLength(expected, batch.Count);
+    if not batch.PrepareForSending(payload) or (payload = '') or
+       fTrackChangesCaptureChanged then
       exit;
     // Publish the full owned snapshot BEFORE clearing the captured work.
     fTrackChangesUnresolvedData := payload;
@@ -3518,20 +3470,22 @@ begin
     if fTrackChangesDeletedCount > 10000 then
       fTrackChangesDeleted := nil;
     fTrackChangesDeletedCount := 0;
-    p := pointer(fValue);
-    // The same prefix is still clean: StorageLock has not been released.
-    inc(p, firstDirty);
-    while p <> pEnd do
+    for j := firstDirty to n - 1 do
     begin
+      if indexed then
+        p := @fValue[slots[j]]
+      else
+        p := @fValue[j];
       b := pointer(PAnsiChar(p^) + off);
       FillZero(b^);
-      inc(p);
     end;
     if fDirtyIndexEnabled then
       DirtyIndexResetEpoch;
     Captured := true;
     result := true;
   finally
+    fTrackChangesCapturing := false;
+    fTrackChangesCaptureChanged := false;
     StorageUnLock;
   end;
 end;
@@ -3544,9 +3498,9 @@ var
 begin
   result := false;
   // The raw BatchSend parser may modify Data in-place. Never send the snapshot.
+  inc(fTrackChangesGeneration); // also invalidate old tokens on copy failure
   wire := fTrackChangesUnresolvedData;
   UniqueString(wire);
-  inc(fTrackChangesGeneration); // each send gets a fresh resolution token
   status := fTrackChangesPersistence.BatchSend(fStoredClass, wire, results,
     length(fTrackChangesExpected));
   if (status = HTTP_SUCCESS) and
@@ -3602,6 +3556,8 @@ begin
     end;
     if capture and (fCount = 0) and (fTrackChangesDeletedCount = 0) then
     begin
+      if fDirtyIndexEnabled then
+        DirtyIndexResetEpoch;
       result := true;
       exit;
     end;
@@ -3915,8 +3871,7 @@ var
 begin
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'DropValues' {$endif});
   try
-    if fDirtyIndexCapturing then
-      ERestStorage.RaiseUtf8('%.DropValues: source mutation during indexed capture', [self]);
+    CheckCaptureWrite;
     if fDirtyIndexEnabled then
     begin
       DirtyIndexResetEpoch;
@@ -4021,8 +3976,7 @@ begin
   QueryPerformanceMicroSeconds(start);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'LoadFromJson' {$endif});
   try
-    if fDirtyIndexCapturing then
-      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
+    CheckCaptureWrite;
     if fCount > 0 then
       DropValues({andupdatefile=}false);
     fModified := false;
@@ -4140,8 +4094,7 @@ begin
   R.Init(MS.Memory, MS.Size);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'LoadFromBinary' {$endif});
   try
-    if fDirtyIndexCapturing then
-      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
+    CheckCaptureWrite;
     try
       // check header: expect same exact RTTI
       R.VarUtf8(s);
@@ -4156,6 +4109,7 @@ begin
       fModified := false;
       n := R.ReadVarUInt32Array(ID32);
       SetLength(fValue, abs(n)); // allocate all at once
+      fCount := length(fValue); // DropValues can now free partial loads on error
       if n < 0 then
       begin
         // was wkFakeMarker -> TID were stored as VarUInt64 diffs
@@ -4418,8 +4372,9 @@ begin
         [ID, fStoredClass, P.Name], sllDB);
     exit;
   end;
-  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdateFieldIncrement' {$endif});
+  StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdateFieldIncrement' {$endif});
   try
+    CheckCaptureWrite;
     i := IDToIndex(ID);
     if i < 0 then
     begin
@@ -4500,6 +4455,7 @@ begin
   match := TSynList.Create;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdateField' {$endif});
   try
+    CheckCaptureWrite;
     // find matching match[]
     if FindWhereEqual(ndx, WhereValueString,
         DoAddToListEvent, match, 0, 0) = 0 then
@@ -4559,8 +4515,7 @@ begin
   end;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdate' {$endif});
   try
-    if fDirtyIndexCapturing then
-      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
+    CheckCaptureWrite;
     i := IDToIndex(ID);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, ID, oeUpdate) then
@@ -4609,8 +4564,7 @@ begin
     exit;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateOne' {$endif});
   try
-    if fDirtyIndexCapturing then
-      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
+    CheckCaptureWrite;
     i := IDToIndex(Rec.IDValue);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, Rec.IDValue, oeUpdate) then
@@ -4660,8 +4614,7 @@ begin
     exit;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateOne' {$endif});
   try
-    if fDirtyIndexCapturing then
-      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
+    CheckCaptureWrite;
     i := IDToIndex(ID);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, ID, oeUpdate) then
@@ -4754,6 +4707,7 @@ begin
     exit;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdateBlob' {$endif});
   try
+    CheckCaptureWrite;
     i := IDToIndex(aID);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, aID, oeUpdate) then
@@ -4788,6 +4742,7 @@ begin
     begin
       StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateBlobFields' {$endif});
       try
+        CheckCaptureWrite;
         i := IDToIndex(Value.IDValue);
         if (i < 0) or
            not RecordCanBeUpdated(Table, Value.IDValue, oeUpdate) then
