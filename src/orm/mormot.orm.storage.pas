@@ -3962,6 +3962,8 @@ begin
   QueryPerformanceMicroSeconds(start);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'LoadFromJson' {$endif});
   try
+    if fDirtyIndexCapturing then
+      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
     if fCount > 0 then
       DropValues({andupdatefile=}false);
     fModified := false;
@@ -4079,6 +4081,8 @@ begin
   R.Init(MS.Memory, MS.Size);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'LoadFromBinary' {$endif});
   try
+    if fDirtyIndexCapturing then
+      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
     try
       // check header: expect same exact RTTI
       R.VarUtf8(s);
@@ -4497,6 +4501,8 @@ begin
   end;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdate' {$endif});
   try
+    if fDirtyIndexCapturing then
+      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
     i := IDToIndex(ID);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, ID, oeUpdate) then
@@ -4543,6 +4549,8 @@ begin
     exit;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateOne' {$endif});
   try
+    if fDirtyIndexCapturing then
+      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
     i := IDToIndex(Rec.IDValue);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, Rec.IDValue, oeUpdate) then
@@ -4578,6 +4586,8 @@ begin
     exit;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateOne' {$endif});
   try
+    if fDirtyIndexCapturing then
+      ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
     i := IDToIndex(ID);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, ID, oeUpdate) then
