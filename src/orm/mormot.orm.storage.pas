@@ -710,10 +710,11 @@ type
     rpValidate, rpCleanup, rpCompleteWait, rpCompleteHold, rpDone);
   TRestMemoryFlushProfile = record
     ElapsedUs: array[TRestMemoryProfilePhase] of Int64;
-    StartedUs, LastUs, TotalUs: Int64;
+    StartedUs, LastUs, TotalUs, ExpectedResizeUs: Int64;
     Phase: TRestMemoryProfilePhase;
     Rows, Deleted, DiscoveryVisits, AddVisits, UpdateVisits, ClearVisits,
-      Added, Updated, ExpectedGrows, ExpectedCapacity, PayloadBytes: PtrInt;
+      Added, Updated, ExpectedGrows, ExpectedCapacity, ExpectedResizeCalls,
+      PayloadBytes: PtrInt;
     Succeeded, Captured, Replay: boolean;
   end;
 {$endif}
@@ -3178,6 +3179,9 @@ var
   b: PFieldBits;
   i, maxExpected, firstDirty: PtrInt;
   p, pEnd: POrm;
+{$ifdef RESTMEMORY_PROFILE}
+  ResizeStartUs, ResizeEndUs: Int64;
+{$endif}
   procedure GrowExpected;
   var
     capacity: PtrInt;
@@ -3193,7 +3197,15 @@ var
       capacity := capacity * 2;
     if capacity > maxExpected then
       capacity := maxExpected;
+{$ifdef RESTMEMORY_PROFILE}
+    QueryPerformanceMicroSeconds(ResizeStartUs);
+{$endif}
     SetLength(expected, capacity);
+{$ifdef RESTMEMORY_PROFILE}
+    QueryPerformanceMicroSeconds(ResizeEndUs);
+    inc(Prof.ExpectedResizeUs, ResizeEndUs - ResizeStartUs);
+    inc(Prof.ExpectedResizeCalls);
+{$endif}
 {$ifdef RESTMEMORY_PROFILE}
     inc(Prof.ExpectedGrows);
     Prof.ExpectedCapacity := capacity;
@@ -3246,7 +3258,15 @@ begin
     // Do not clear any dirty bits or deletion IDs until capture completes.
     maxExpected := PtrInt(fCount) + PtrInt(fTrackChangesDeletedCount);
     // Deletion count is known; reserve further entries only on demand.
+{$ifdef RESTMEMORY_PROFILE}
+    QueryPerformanceMicroSeconds(ResizeStartUs);
+{$endif}
     SetLength(expected, fTrackChangesDeletedCount);
+{$ifdef RESTMEMORY_PROFILE}
+    QueryPerformanceMicroSeconds(ResizeEndUs);
+    inc(Prof.ExpectedResizeUs, ResizeEndUs - ResizeStartUs);
+    inc(Prof.ExpectedResizeCalls);
+{$endif}
 {$ifdef RESTMEMORY_PROFILE}
     Prof.ExpectedCapacity := length(expected);
     ProfileStep(Prof, rpDelete);
@@ -3313,7 +3333,15 @@ begin
       result := true;
       exit;
     end;
+{$ifdef RESTMEMORY_PROFILE}
+    QueryPerformanceMicroSeconds(ResizeStartUs);
+{$endif}
     SetLength(expected, batch.Count);
+{$ifdef RESTMEMORY_PROFILE}
+    QueryPerformanceMicroSeconds(ResizeEndUs);
+    inc(Prof.ExpectedResizeUs, ResizeEndUs - ResizeStartUs);
+    inc(Prof.ExpectedResizeCalls);
+{$endif}
     if not batch.PrepareForSending(payload) or (payload = '') then
       exit;
 {$ifdef RESTMEMORY_PROFILE}
