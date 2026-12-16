@@ -2421,7 +2421,13 @@ begin
   if TrackingFault = Point then
   begin
     TrackingFault := tfNone;
+    // FPC heap exceptions are preallocated; constructing one manually
+    // leaves AllowFree=false and leaks the exception instance.
+    {$ifdef FPC}
+    SysUtils.OutOfMemoryError;
+    {$else}
     raise EOutOfMemory.Create('Lab injected tracking allocation failure');
+    {$endif FPC}
   end;
 end;
 {$endif RESTMEMORY_FAULTS}
