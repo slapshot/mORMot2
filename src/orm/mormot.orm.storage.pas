@@ -3300,13 +3300,13 @@ begin
       end;
       inc(p);
     end;
-    p := pointer(fValue);
-    // The clean prefix
 {$ifdef RESTMEMORY_PROFILE}
     Prof.AddVisits := fCount - firstDirty;
     Prof.Added := batch.Count - Prof.Deleted;
     ProfileStep(Prof, rpUpdate);
-{$endif} was verified under this same lock.
+{$endif}
+    p := pointer(fValue);
+    // The clean prefix was verified under this same lock.
     // Reuse it for partial updates, not only the Add discovery pass.
     inc(p, firstDirty);
     while p <> pEnd do
