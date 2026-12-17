@@ -6667,7 +6667,11 @@ type
   /// the execution state of a TExternalProcess instance
   TExternalProcessState = (epsNotStarted, epsRunning, epsExited, epsFailed);
   TExternalProcessFlag = (fOutputEof, fTerminated, fAborted, fKilling,
-    fThreaded, fZombie, fKeepOutput, fKeepError);
+    fThreaded, fZombie, fKeepOutput, fKeepError,
+    fOutputCallbackFailed, fErrorCallbackFailed);
+
+  /// a background output callback failed during TExternalProcess execution
+  EExternalProcessCallback = class(Exception);
 
   /// execute an external process with redirected standard input and output
   // - stdin/stdout/stderr redirection is defined by the Start() options, by
@@ -6797,6 +6801,8 @@ type
     // - returns the exit code, or -1 on timeout
     // - also waits for the end of output, so for any child process which
     // inherited the process stdout or stderr
+    // - raises EExternalProcessCallback if a background output callback failed
+    // once the child and output have completed; ExitCode remains the child status
     function WaitFor(waitms: cardinal = INFINITE): integer;
     /// check if the process is still running
     function Running: boolean;
@@ -6826,10 +6832,13 @@ type
     // - should be set before Start(), and is called from the background thread
     // - the content is not appended to the ReadAvailable buffer, and the
     // function result is ignored
+    // - if the callback raises, its stream is still drained but further callback
+    // invocations for that stream are suppressed; WaitFor reports the failure
     property OnOutput: TOnRedirect
       read fOnOutput write fOnOutput;
     /// optional callback receiving the stderr content, with roStderrPipe
     // - should be set before Start(), and is called from the background thread
+    // - callback exceptions are handled as for OnOutput
     property OnError: TOnRedirect
       read fOnError write fOnError;
   end;
@@ -14179,10 +14188,24 @@ begin
   end;
   if Assigned(cb) then
   begin
+    // Keep draining both pipes if a background callback failed, without
+    // invoking the failed callback again or retaining its undelivered data.
+    if (iserror and IsSet(fErrorCallbackFailed)) or
+       (not iserror and IsSet(fOutputCallbackFailed)) then
+      exit;
     FastSetString(u, p, len);
-    if cb(u, fPid) and
-       not IsSet(fKilling) then
-      SetFlag(fAborted); // only used by Redirect()
+    try
+      if cb(u, fPid) and
+         not IsSet(fKilling) then
+        SetFlag(fAborted); // only used by Redirect()
+    except
+      if not IsSet(fThreaded) then
+        raise; // synchronous RunRedirect keeps its existing behavior
+      if iserror then
+        SetFlag(fErrorCallbackFailed)
+      else
+        SetFlag(fOutputCallbackFailed);
+    end;
   end;
 end;
 
@@ -14364,6 +14387,10 @@ begin
       SleepHiRes(1)
     else if DoPump(10) < 0 then
       break;
+  if IsSet(fOutputCallbackFailed) then
+    raise EExternalProcessCallback.Create('TExternalProcess stdout callback failed');
+  if IsSet(fErrorCallbackFailed) then
+    raise EExternalProcessCallback.Create('TExternalProcess stderr callback failed');
   result := fExitCode;
 end;
 
