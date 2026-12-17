@@ -1166,8 +1166,9 @@ type
     fMethod: TSynTestMethodInfo;
     fHasMethod: boolean;
     fCallback: TNotifyEvent;
+    fCase: TSynTestCase;
   public
-    constructor Create(const aCallback: TNotifyEvent);
+    constructor Create(aCase: TSynTestCase; const aCallback: TNotifyEvent);
     procedure Execute(Sender: TObject);
   end;
 
@@ -1180,13 +1181,15 @@ type
 
   TSynTestLoggedWorker = class(TLoggedWorker)
   public
-    procedure RunTest(const OnTask: TNotifyEvent; Sender: TObject;
-      const TaskName: RawUtf8; ForcedThread: boolean);
+    procedure RunTest(aCase: TSynTestCase; const OnTask: TNotifyEvent;
+      Sender: TObject; const TaskName: RawUtf8; ForcedThread: boolean);
   end;
 
-constructor TSynTestWork.Create(const aCallback: TNotifyEvent);
+constructor TSynTestWork.Create(aCase: TSynTestCase;
+  const aCallback: TNotifyEvent);
 begin
   inherited Create;
+  fCase := aCase;
   fCallback := aCallback;
   fHasMethod := _CurrentMethodInfo <> nil;
   if fHasMethod then
@@ -1203,7 +1206,14 @@ begin
   else
     _CurrentMethodInfo := nil;
   try
-    fCallback(Sender);
+    try
+      fCallback(Sender);
+    except
+      on E: Exception do
+        // Scheduled work is part of the test; record one failed assertion
+        // instead of relying on the generic thread logger to report it.
+        fCase.Check(false, 'Worker exception ' + E.ClassName + ': ' + E.Message);
+    end;
   finally
     _CurrentMethodInfo := previous;
   end;
@@ -1214,18 +1224,19 @@ constructor TSynTestPoolTask.Create(aCase: TSynTestCase;
 var
   context: TSynTestWork;
 begin
-  context := TSynTestWork.Create(aWorker);
+  context := TSynTestWork.Create(aCase, aWorker);
   fKeepAlive := context;
   inherited Create(aCase, context.Execute);
 end;
 
-procedure TSynTestLoggedWorker.RunTest(const OnTask: TNotifyEvent;
-  Sender: TObject; const TaskName: RawUtf8; ForcedThread: boolean);
+procedure TSynTestLoggedWorker.RunTest(aCase: TSynTestCase;
+  const OnTask: TNotifyEvent; Sender: TObject; const TaskName: RawUtf8;
+  ForcedThread: boolean);
 var
   work: TLoggedWork;
   context: TSynTestWork;
 begin
-  context := TSynTestWork.Create(OnTask);
+  context := TSynTestWork.Create(aCase, OnTask);
   work.KeepAlive := context;
   work.Name := TaskName;
   work.Task := context.Execute;
@@ -1270,7 +1281,7 @@ begin
     fOwner.DoLog(sllDebug, 'Run [%,%] using %',
       [TaskName, ForcedThreaded, fBackgroundRun]);
     TSynTestLoggedWorker(fBackgroundRun).RunTest(
-      OnTask, Sender, TaskName, ForcedThreaded);
+      self, OnTask, Sender, TaskName, ForcedThreaded);
   end;
 end;
 
@@ -1296,8 +1307,8 @@ procedure TSynTestCase.RunTask(const Worker: TNotifyEvent;
   const Name: RawUtf8);
 begin
   fOwner.DoLog(sllTrace, 'RunTask [%]', [Name]);
-  Check(fOwner.Tasks.Add(TSynTestPoolTask.Create(self, Worker)),
-    Utf8ToString(Name));
+  CheckEqual(ord(fOwner.Tasks.Add(TSynTestPoolTask.Create(self, Worker))),
+    1, Name);
 end;
 
 procedure TSynTestCase.RunTasks(const Worker: TNotifyEvent;
@@ -1741,10 +1752,16 @@ begin
             except
               on E: Exception do
               begin
+                // Share the failure-list lock with concurrent worker Check().
+                fSafe.Lock;
+                try
+                  AddFailed(E.ClassName + ': ' + E.Message);
+                finally
+                  fSafe.UnLock;
+                end;
                 ConsoleLock;
                 try
                   DoColor(ccLightRed);
-                  AddFailed(E.ClassName + ': ' + E.Message);
                   if nfo <> nil then
                     DoTextLn(['! ', nfo^.IdentTestName]);
                   DoTextLn(['! Raised ', E.ClassName, ': ', E.Message]);
@@ -1805,11 +1822,16 @@ begin
       on E: Exception do
       begin
         // assume any exception not intercepted above is a failure
+        err := E.ClassName + ': ' + E.Message;
+        fSafe.Lock;
+        try
+          AddFailed(err);
+        finally
+          fSafe.UnLock;
+        end;
         ConsoleLock;
         try
           DoColor(ccLightRed);
-          err := E.ClassName + ': ' + E.Message;
-          AddFailed(err);
           DoText(['! ', err]);
         finally
           ConsoleUnLock;
