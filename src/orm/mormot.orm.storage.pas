@@ -744,6 +744,11 @@ type
     fTrackChangesPersistence: IRestOrm;
     fTrackChangesDeleted: TInt64DynArray; // TIDDynArray
     fTrackChangesDeletedCount: integer;
+    // Optional bounded index of stable IDs; dirty masks remain authoritative.
+    fDirtyIndexIDs: TInt64DynArray;
+    fDirtyIndexCount: integer;
+    fDirtyIndexEnabled, fDirtyIndexScan, fDirtyIndexUnsafe: boolean;
+    fDirtyIndexCapturing, fDirtyIndexCaptureChanged: boolean;
     fCommitShouldNotUpdateFile: boolean;
     function UniqueFieldsUpdateOK(aRec: TOrm; aUpdateIndex: integer;
       aFields: PFieldBits): boolean;
@@ -754,6 +759,11 @@ type
       {$ifdef HASINLINE}inline;{$endif}
     procedure InternalTrackChangeUpdated(aRec: TOrm; const Fields: TFieldBits);
       {$ifdef HASINLINE}inline;{$endif}
+    procedure DirtyIndexReset;
+    procedure DirtyIndexRegister(aRec: TOrm);
+    function DirtyIndexResolve(off: PtrInt; out slots: TIntegerDynArray): PtrInt;
+    procedure CheckDirtyIndexCaptureWrite;
+    procedure CheckDirtyIndexIdentity(aRec: TOrm; ID: TID);
     procedure SetFileName(const aFileName: TFileName);
     procedure ComputeStateAfterLoad(loadstart: Int64; binary: boolean);
     procedure SetBinaryFile(aBinary: boolean);
@@ -1032,6 +1042,14 @@ type
     // - tracked changes are consumed during batch preparation, and are not
     // automatically retried on failure: reconcile the persistence if needed
     function TrackChangesAndFlush: boolean;
+    /// experimental opt-in dirty-ID index for the plain, non-unique memory storage
+    // - enable only with stable IDs and all edits/notifications under StorageLock
+    // - do not edit the dirty masks or IDs directly; no change to persistence policy
+    // - configure while no flush or modification is taking place
+    procedure TrackChangesUseDirtyIndex(Enabled: boolean);
+    /// diagnostic state of the optional index
+    function TrackChangesDirtyIndexState(out Pending: integer;
+      out ScanFallback: boolean): boolean;
     /// low-level TOnFindWhereEqual callback doing nothing
     class procedure DoNothingEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
     /// low-level TOnFindWhereEqual callback making PPointer(aDest)^ := aRec
@@ -2328,13 +2346,109 @@ procedure TRestStorageInMemory.InternalTrackChangeUpdated(aRec: TOrm;
   const Fields: TFieldBits);
 var
   b: PFieldBits;
+  registerID: boolean;
 begin
   b := pointer(PAnsiChar(aRec) + fTrackChangesFieldBitsOffset);
+  if fDirtyIndexCapturing then
+    fDirtyIndexCaptureChanged := true;
+  registerID := fDirtyIndexEnabled and not fDirtyIndexScan and
+    not fDirtyIndexUnsafe and not IsZero(Fields) and
+    (IsZero(b^) or IsAllFields(Fields));
   {$if SizeOf(TFieldBits) = 8}
   PInt64(b)^ := PInt64(b)^ or PInt64(@Fields)^;
   {$else}
   b^ := b^ + Fields;
   {$ifend}
+  if registerID then
+    DirtyIndexRegister(aRec);
+end;
+
+procedure TRestStorageInMemory.DirtyIndexReset;
+begin
+  fDirtyIndexCount := 0;
+  fDirtyIndexScan := fDirtyIndexUnsafe;
+  if length(fDirtyIndexIDs) > 16384 then
+    fDirtyIndexIDs := nil;
+end;
+
+procedure TRestStorageInMemory.DirtyIndexRegister(aRec: TOrm);
+begin
+  if (fDirtyIndexCount >= 16384) or
+     ((fDirtyIndexCount >= 64) and (fDirtyIndexCount >= fCount div 20)) then
+  begin
+    fDirtyIndexScan := true;
+    exit;
+  end;
+  // Set mask first; a failed registration must force a full scan.
+  fDirtyIndexScan := true;
+  try
+    AddInt64(fDirtyIndexIDs, fDirtyIndexCount, aRec.IDValue);
+    fDirtyIndexScan := false;
+  except
+    on E: EOutOfMemory do
+      fDirtyIndexCount := 0;
+  end;
+end;
+
+function TRestStorageInMemory.DirtyIndexResolve(off: PtrInt;
+  out slots: TIntegerDynArray): PtrInt;
+var
+  j, n, ndx: PtrInt;
+  key: TOrm;
+  b: PFieldBits;
+begin
+  result := 0;
+  if fDirtyIndexCount = 0 then
+    exit;
+  SetLength(slots, fDirtyIndexCount);
+  // Local search key: do not introduce a new user of the shared fSearchRec.
+  key := NewOrmInstance;
+  try
+    n := 0;
+    for j := 0 to fDirtyIndexCount - 1 do
+    begin
+      key.IDValue := fDirtyIndexIDs[j];
+      ndx := fValues.FindHashed(key);
+      if ndx < 0 then
+        continue; // deleted since registration
+      b := pointer(PAnsiChar(fValue[ndx]) + off);
+      if not IsZero(b^) then
+      begin
+        slots[n] := ndx;
+        inc(n);
+      end;
+    end;
+  finally
+    key.Free;
+  end;
+  if n > 1 then
+    QuickSortInteger(pointer(slots), 0, n - 1);
+  for j := 0 to n - 1 do
+    if (result = 0) or (slots[j] <> slots[result - 1]) then
+    begin
+      slots[result] := slots[j];
+      inc(result);
+    end;
+end;
+
+procedure TRestStorageInMemory.CheckDirtyIndexCaptureWrite;
+begin
+  if fDirtyIndexCapturing then
+  begin
+    fDirtyIndexCaptureChanged := true;
+    ERestStorage.RaiseUtf8('%.source mutation during indexed capture', [self]);
+  end;
+end;
+
+procedure TRestStorageInMemory.CheckDirtyIndexIdentity(aRec: TOrm; ID: TID);
+begin
+  // Existing upstream APIs may accept a changed ID. Do not rely on the
+  // hash index after such an edit; keep the original scan semantics.
+  if fDirtyIndexEnabled and (aRec.IDValue <> ID) then
+  begin
+    fDirtyIndexUnsafe := true;
+    fDirtyIndexScan := true;
+  end;
 end;
 
 function TRestStorageInMemory.IDToIndex(ID: TID): PtrInt;
@@ -2358,6 +2472,7 @@ begin
   if (self = nil) or
      (Rec = nil) then
     exit;
+  CheckDirtyIndexCaptureWrite;
   // ensure no duplicated ID or unique field
   for f := 0 to length(fUnique) - 1 do
   begin
@@ -2513,6 +2628,7 @@ var
   id: TID;
   rec: TOrm;
 begin
+  CheckDirtyIndexCaptureWrite;
   if cardinal(aIndex) >= cardinal(fCount) then
     result := false
   else
@@ -2556,6 +2672,7 @@ begin
   dec(n);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineDeleteWhere' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
     for i := 0 to n do
     begin
       if IDs[i] = fMaxID then
@@ -3008,6 +3125,12 @@ begin
     exit;
   StorageLock(WillModifyContent {$ifdef DEBUGSTORAGELOCK}, 'ForEach' {$endif});
   try
+    if WillModifyContent then
+    begin
+      CheckDirtyIndexCaptureWrite;
+      if fDirtyIndexEnabled then
+        fDirtyIndexScan := true;
+    end;
     for i := 0 to fCount - 1 do
       OnEachProcess(Dest, fValue[i], i);
   finally
@@ -3020,6 +3143,12 @@ procedure TRestStorageInMemory.TrackChanges(FieldBitsOffset: pointer;
 begin
   if self = nil then
     exit;
+  CheckDirtyIndexCaptureWrite;
+  if fDirtyIndexEnabled and fTrackChangesAndFlushRunning then
+    ERestStorage.RaiseUtf8('%.TrackChanges during flush', [self]);
+  fDirtyIndexEnabled := false;
+  fDirtyIndexIDs := nil;
+  DirtyIndexReset;
   fTrackChangesFieldBitsOffset := 0;
   fTrackChangesPersistence := nil;
   if Persistence = nil then
@@ -3030,6 +3159,60 @@ begin
   Persistence.Model.GetTableIndexExisting(fStoredClass); // ensure support table
   fTrackChangesFieldBitsOffset := PtrUInt(FieldBitsOffset);
   fTrackChangesPersistence := Persistence;
+end;
+
+procedure TRestStorageInMemory.TrackChangesUseDirtyIndex(Enabled: boolean);
+var
+  i: PtrInt;
+  key: TOrm;
+begin
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesUseDirtyIndex'{$endif});
+  try
+    CheckDirtyIndexCaptureWrite;
+    if fTrackChangesAndFlushRunning then
+      ERestStorage.RaiseUtf8('%.TrackChangesUseDirtyIndex during flush', [self]);
+    if Enabled and ((fTrackChangesFieldBitsOffset = 0) or
+       (fTrackChangesPersistence = nil) or fDirtyIndexUnsafe or
+       (ClassType <> TRestStorageInMemory) or (fUnique <> nil)) then
+      ERestStorage.RaiseUtf8('%.TrackChangesUseDirtyIndex unsupported storage', [self]);
+    if fDirtyIndexEnabled = Enabled then
+      exit;
+    if Enabled and (fCount <> 0) then
+    begin
+      // Validate existing identity map once on opt-in, outside timed flushes.
+      key := NewOrmInstance;
+      try
+        for i := 0 to fCount - 1 do
+        begin
+          key.IDValue := fValue[i].IDValue;
+          if (key.IDValue <= 0) or (fValues.FindHashed(key) <> i) then
+            ERestStorage.RaiseUtf8('%.TrackChangesUseDirtyIndex invalid identity', [self]);
+        end;
+      finally
+        key.Free;
+      end;
+    end;
+    DirtyIndexReset;
+    fDirtyIndexEnabled := Enabled;
+    fDirtyIndexScan := Enabled and (fCount <> 0);
+    if not Enabled then
+      fDirtyIndexIDs := nil;
+  finally
+    StorageUnLock;
+  end;
+end;
+
+function TRestStorageInMemory.TrackChangesDirtyIndexState(out Pending: integer;
+  out ScanFallback: boolean): boolean;
+begin
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesDirtyIndexState'{$endif});
+  try
+    result := fDirtyIndexEnabled;
+    Pending := fDirtyIndexCount;
+    ScanFallback := fDirtyIndexScan;
+  finally
+    StorageUnLock;
+  end;
 end;
 
 procedure TRestStorageInMemory.TrackChangeUpdated(aRec: TOrm;
@@ -3060,9 +3243,10 @@ function TRestStorageInMemory.TrackChangesAndFlush: boolean;
 var
   batch: TRestBatch;
   b: PFieldBits;
-  off, i, firstAdd, afterAdd: PtrInt;
+  off, i, j, nslots, firstAdd, afterAdd: PtrInt;
+  slots: TIntegerDynArray;
   status: integer;
-  ok: boolean;
+  ok, indexed, captureDone: boolean;
   results: TIDDynArray;
   log: ISynLog;
   p, pEnd: POrm; // this is the fastest pattern to iterate over the list
@@ -3075,51 +3259,136 @@ begin
     try
       off := fTrackChangesFieldBitsOffset;
       if (off = 0) or
-         fTrackChangesAndFlushRunning or
+         fTrackChangesAndFlushRunning or fDirtyIndexCapturing or
          (fTrackChangesPersistence = nil) or
          ((fCount = 0) and
           (fTrackChangesDeletedCount = 0)) then
         exit;
-      batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
-      fTrackChangesAndFlushRunning := true; // protected by StorageLock
-      // delete any previous value before any Add/Update
-      for i := 0 to fTrackChangesDeletedCount - 1 do
-        if batch.Delete(fTrackChangesDeleted[i]) < 0 then
-          result := false;
-      if fTrackChangesDeletedCount > 10000 then
-        fTrackChangesDeleted := nil;  // release memory only if > 16KB
-      fTrackChangesDeletedCount := 0; // flush
-      // first loop is for all Add() - to generate multi-insert if possible
-      p := pointer(fValue);
-      pEnd := p;
-      inc(pEnd, fCount); // also safe when fValue is nil or full
-      while p <> pEnd do
-      begin
-        b := pointer(PAnsiChar(p^) + off);
-        if IsAllFields(b^) then
+      // Protect only the opt-in capture from recursive source mutation.
+      fDirtyIndexCapturing := fDirtyIndexEnabled;
+      fDirtyIndexCaptureChanged := false;
+      captureDone := false;
+      try
+        indexed := fDirtyIndexEnabled and not fDirtyIndexScan and
+          not fDirtyIndexUnsafe;
+        nslots := 0;
+        if indexed then
         begin
-          if log = nil then // only start logging if something is to be written
-            logclass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
-          if batch.Add(p^, {senddata=}true, {forceid=}true, ALL_FIELDS, true) < 0 then
-            result := false;
-          FillZero(b^); // flush
+          try
+            nslots := DirtyIndexResolve(off, slots);
+          except
+            on E: EOutOfMemory do
+            begin
+              indexed := false;
+              fDirtyIndexScan := true;
+              slots := nil;
+            end;
+          end;
+          if fDirtyIndexCaptureChanged then
+            ERestStorage.RaiseUtf8('%.dirty index capture changed', [self]);
+          if indexed and (nslots = 0) and (fTrackChangesDeletedCount = 0) then
+          begin
+            DirtyIndexReset;
+            captureDone := true;
+            exit;
+          end;
         end;
-        inc(p);
-      end;
-      // next loop is for all Update() - not worth regrouping by fieldbits
-      p := pointer(fValue);
-      while p <> pEnd do
-      begin
-        b := pointer(PAnsiChar(p^) + off);
-        if not IsZero(b^) then
+        batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
+        fTrackChangesAndFlushRunning := true; // protected by StorageLock
+        if fDirtyIndexCaptureChanged then
+          ERestStorage.RaiseUtf8('%.dirty index capture changed', [self]);
+        // delete any previous value before any Add/Update
+        for i := 0 to fTrackChangesDeletedCount - 1 do
         begin
-          if log = nil then
-            logclass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
-          if batch.Update(p^, b^, {DoNotAutoComputeFields=}true) < 0 then
+          if batch.Delete(fTrackChangesDeleted[i]) < 0 then
             result := false;
-          FillZero(b^); // flush
+          if fDirtyIndexCaptureChanged then
+            ERestStorage.RaiseUtf8('%.dirty index capture changed', [self]);
         end;
-        inc(p);
+        if fTrackChangesDeletedCount > 10000 then
+          fTrackChangesDeleted := nil;  // release memory only if > 16KB
+        fTrackChangesDeletedCount := 0; // flush
+        if indexed then
+        begin
+          // Resolve stable IDs to live slots once, then keep the original order.
+          for j := 0 to nslots - 1 do
+          begin
+            p := @fValue[slots[j]];
+            b := pointer(PAnsiChar(p^) + off);
+            if IsAllFields(b^) then
+            begin
+              if log = nil then
+                logclass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
+              if batch.Add(p^, {senddata=}true, {forceid=}true, ALL_FIELDS, true) < 0 then
+                result := false;
+              if fDirtyIndexCaptureChanged then
+                ERestStorage.RaiseUtf8('%.dirty index capture changed', [self]);
+              FillZero(b^);
+            end;
+          end;
+          for j := 0 to nslots - 1 do
+          begin
+            p := @fValue[slots[j]];
+            b := pointer(PAnsiChar(p^) + off);
+            if not IsZero(b^) then
+            begin
+              if log = nil then
+                logclass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
+              if batch.Update(p^, b^, {DoNotAutoComputeFields=}true) < 0 then
+                result := false;
+              if fDirtyIndexCaptureChanged then
+                ERestStorage.RaiseUtf8('%.dirty index capture changed', [self]);
+              FillZero(b^);
+            end;
+          end;
+        end
+        else
+        begin
+          // first loop is for all Add() - to generate multi-insert if possible
+          p := pointer(fValue);
+          pEnd := p;
+          inc(pEnd, fCount); // also safe when fValue is nil or full
+          while p <> pEnd do
+          begin
+            b := pointer(PAnsiChar(p^) + off);
+            if IsAllFields(b^) then
+            begin
+              if log = nil then // only start logging if something is to be written
+                logclass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
+              if batch.Add(p^, {senddata=}true, {forceid=}true, ALL_FIELDS, true) < 0 then
+                result := false;
+              if fDirtyIndexCaptureChanged then
+                ERestStorage.RaiseUtf8('%.dirty index capture changed', [self]);
+              FillZero(b^); // flush
+            end;
+            inc(p);
+          end;
+          // next loop is for all Update() - not worth regrouping by fieldbits
+          p := pointer(fValue);
+          while p <> pEnd do
+          begin
+            b := pointer(PAnsiChar(p^) + off);
+            if not IsZero(b^) then
+            begin
+              if log = nil then
+                logclass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
+              if batch.Update(p^, b^, {DoNotAutoComputeFields=}true) < 0 then
+                result := false;
+              if fDirtyIndexCaptureChanged then
+                ERestStorage.RaiseUtf8('%.dirty index capture changed', [self]);
+              FillZero(b^); // flush
+            end;
+            inc(p);
+          end;
+        end;
+        if fDirtyIndexEnabled then
+          DirtyIndexReset;
+        captureDone := true;
+      finally
+        if fDirtyIndexEnabled and not captureDone then
+          fDirtyIndexScan := true;
+        fDirtyIndexCapturing := false;
+        fDirtyIndexCaptureChanged := false;
       end;
     finally
       StorageUnLock;
@@ -3450,6 +3719,12 @@ var
 begin
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'DropValues' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
+    if fDirtyIndexEnabled then
+    begin
+      DirtyIndexReset;
+      fDirtyIndexScan := true;
+    end;
     fUnSortedID := false;
     fMaxID := 0;
     if fCount <= 0 then
@@ -3494,6 +3769,11 @@ var
   start: Int64;
 begin
   // now fValue[] contains the just loaded data
+  if fDirtyIndexEnabled then
+  begin
+    DirtyIndexReset;
+    fDirtyIndexScan := true;
+  end;
   QueryPerformanceMicroSeconds(start);
   fCount := length(fValue);
   fValues.Hasher.ForceReHash(@dup);
@@ -3544,6 +3824,9 @@ begin
   QueryPerformanceMicroSeconds(start);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'LoadFromJson' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
+    if fDirtyIndexEnabled then
+      fDirtyIndexScan := true;
     if fCount > 0 then
       DropValues({andupdatefile=}false);
     fModified := false;
@@ -3661,6 +3944,9 @@ begin
   R.Init(MS.Memory, MS.Size);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'LoadFromBinary' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
+    if fDirtyIndexEnabled then
+      fDirtyIndexScan := true;
     try
       // check header: expect same exact RTTI
       R.VarUtf8(s);
@@ -3939,6 +4225,7 @@ begin
   end;
   StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdateFieldIncrement' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
     i := IDToIndex(ID);
     if i < 0 then
     begin
@@ -4019,6 +4306,7 @@ begin
   match := TSynList.Create;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdateField' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
     // find matching match[]
     if FindWhereEqual(ndx, WhereValueString,
         DoAddToListEvent, match, 0, 0) = 0 then
@@ -4079,6 +4367,7 @@ begin
   end;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdate' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
     i := IDToIndex(ID);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, ID, oeUpdate) then
@@ -4098,7 +4387,11 @@ begin
     end
     else
       // direct in-place (partial) update
-      fValue[i].FillFrom(SentData, @modified);
+      try
+        fValue[i].FillFrom(SentData, @modified);
+      finally
+        CheckDirtyIndexIdentity(fValue[i], ID);
+      end;
     fModified := true;
     result := true;
     if fOwner <> nil then
@@ -4125,6 +4418,7 @@ begin
     exit;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateOne' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
     i := IDToIndex(Rec.IDValue);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, Rec.IDValue, oeUpdate) then
@@ -4160,6 +4454,7 @@ begin
     exit;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateOne' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
     i := IDToIndex(ID);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, ID, oeUpdate) then
@@ -4179,8 +4474,12 @@ begin
     end
     else
       // direct in-place (partial) update
-      if not fValue[i].SetFieldSqlVars(Values) then
-        exit;
+      try
+        if not fValue[i].SetFieldSqlVars(Values) then
+          exit;
+      finally
+        CheckDirtyIndexIdentity(fValue[i], ID);
+      end;
     fModified := true;
     result := true;
     if fOwner <> nil then
@@ -4254,6 +4553,7 @@ begin
     exit;
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineUpdateBlob' {$endif});
   try
+    CheckDirtyIndexCaptureWrite;
     i := IDToIndex(aID);
     if (i < 0) or
        not RecordCanBeUpdated(fStoredClass, aID, oeUpdate) then
@@ -4288,6 +4588,7 @@ begin
     begin
       StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateBlobFields' {$endif});
       try
+        CheckDirtyIndexCaptureWrite;
         i := IDToIndex(Value.IDValue);
         if (i < 0) or
            not RecordCanBeUpdated(Table, Value.IDValue, oeUpdate) then
