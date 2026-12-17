@@ -1536,6 +1536,8 @@ type
     Task: TNotifyEvent; // may be TOnLoggedWorkProcessData
     Sender: TObject;
     Data: TDocVariantData;
+    // optional managed ownership of a callback context, including queued work
+    KeepAlive: IInterface;
   end;
 
   /// a class able to run some complex/long process in its own background thread

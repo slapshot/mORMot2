@@ -1154,9 +1154,86 @@ threadvar
 
 procedure TSynTestCase.OnBeforeEachBackgroundTask(Sender: TObject);
 begin
-  // executed in the context of the background thread
-  _CurrentMethodInfo := fOwner.CurrentMethodInfo;
+  // retained for source compatibility; scheduled callbacks now install
+  // their own captured context and restore the previous thread context.
 end;
+
+// Each scheduled callback owns a snapshot of its submission context.
+// The test case and original Sender remain borrowed, as with Run/RunTasks.
+type
+  TSynTestWork = class(TInterfacedObject)
+  private
+    fMethod: TSynTestMethodInfo;
+    fHasMethod: boolean;
+    fCallback: TNotifyEvent;
+  public
+    constructor Create(const aCallback: TNotifyEvent);
+    procedure Execute(Sender: TObject);
+  end;
+
+  TSynTestPoolTask = class(TSynThreadEventTask)
+  private
+    fKeepAlive: IInterface;
+  public
+    constructor Create(aCase: TSynTestCase; const aWorker: TNotifyEvent); reintroduce;
+  end;
+
+  TSynTestLoggedWorker = class(TLoggedWorker)
+  public
+    procedure RunTest(const OnTask: TNotifyEvent; Sender: TObject;
+      const TaskName: RawUtf8; ForcedThread: boolean);
+  end;
+
+constructor TSynTestWork.Create(const aCallback: TNotifyEvent);
+begin
+  inherited Create;
+  fCallback := aCallback;
+  fHasMethod := _CurrentMethodInfo <> nil;
+  if fHasMethod then
+    fMethod := _CurrentMethodInfo^;
+end;
+
+procedure TSynTestWork.Execute(Sender: TObject);
+var
+  previous: PSynTestMethodInfo;
+begin
+  previous := _CurrentMethodInfo;
+  if fHasMethod then
+    _CurrentMethodInfo := @fMethod
+  else
+    _CurrentMethodInfo := nil;
+  try
+    fCallback(Sender);
+  finally
+    _CurrentMethodInfo := previous;
+  end;
+end;
+
+constructor TSynTestPoolTask.Create(aCase: TSynTestCase;
+  const aWorker: TNotifyEvent);
+var
+  context: TSynTestWork;
+begin
+  context := TSynTestWork.Create(aWorker);
+  fKeepAlive := context;
+  inherited Create(aCase, context.Execute);
+end;
+
+procedure TSynTestLoggedWorker.RunTest(const OnTask: TNotifyEvent;
+  Sender: TObject; const TaskName: RawUtf8; ForcedThread: boolean);
+var
+  work: TLoggedWork;
+  context: TSynTestWork;
+begin
+  context := TSynTestWork.Create(OnTask);
+  work.KeepAlive := context;
+  work.Name := TaskName;
+  work.Task := context.Execute;
+  work.Sender := Sender;
+  TSynVarData(work.Data).VType := 0;
+  RunOne(work, ForcedThread);
+end;
+
 
 procedure TSynTestCase.Run(const OnTask: TNotifyEvent; Sender: TObject;
   const TaskName: RawUtf8; Threaded, NotifyTask, ForcedThreaded: boolean);
@@ -1189,13 +1266,11 @@ begin
   else
   begin
     if fBackgroundRun = nil then
-    begin
-      fBackgroundRun := TLoggedWorker.Create(TSynLogTestLog);
-      fBackgroundRun.OnBeforeEachTask := OnBeforeEachBackgroundTask;
-    end;
+      fBackgroundRun := TSynTestLoggedWorker.Create(TSynLogTestLog);
     fOwner.DoLog(sllDebug, 'Run [%,%] using %',
       [TaskName, ForcedThreaded, fBackgroundRun]);
-    fBackgroundRun.Run(OnTask, Sender, TaskName, ForcedThreaded);
+    TSynTestLoggedWorker(fBackgroundRun).RunTest(
+      OnTask, Sender, TaskName, ForcedThreaded);
   end;
 end;
 
@@ -1221,14 +1296,23 @@ procedure TSynTestCase.RunTask(const Worker: TNotifyEvent;
   const Name: RawUtf8);
 begin
   fOwner.DoLog(sllTrace, 'RunTask [%]', [Name]);
-  CheckEqual(fOwner.Tasks.Add(self, Worker), 1, Name);
+  Check(fOwner.Tasks.Add(TSynTestPoolTask.Create(self, Worker)),
+    Utf8ToString(Name));
 end;
 
 procedure TSynTestCase.RunTasks(const Worker: TNotifyEvent;
   Count: integer; const Name: RawUtf8);
+var
+  added: integer;
 begin
   fOwner.DoLog(sllTrace, 'RunTasks count=% [%]', [Count, Name]);
-  CheckEqual(fOwner.Tasks.Add(self, Worker, Count), Count, Name);
+  added := 0;
+  while added < Count do
+    if fOwner.Tasks.Add(TSynTestPoolTask.Create(self, Worker)) then
+      inc(added)
+    else
+      break;
+  CheckEqual(added, Count, Name);
 end;
 
 procedure TSynTestCase.WaitTasks(const Name: RawUtf8; TimeOutMS: cardinal);
