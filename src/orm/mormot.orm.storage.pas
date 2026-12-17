@@ -767,8 +767,10 @@ type
       {$ifdef HASINLINE}inline;{$endif}
     procedure DirtyIndexReset;
     procedure DirtyIndexRegister(aRec: TOrm);
+    procedure DirtyIndexRegisterGrow(ID: TID);
     function DirtyIndexResolve(off: PtrInt; out slots: TIntegerDynArray): PtrInt;
     procedure CheckDirtyIndexCaptureWrite;
+      {$ifdef HASINLINE}inline;{$endif}
     procedure CheckDirtyIndexIdentity(aRec: TOrm; ID: TID);
     procedure SetFileName(const aFileName: TFileName);
     procedure ComputeStateAfterLoad(loadstart: Int64; binary: boolean);
@@ -2389,13 +2391,29 @@ begin
     fDirtyIndexScan := true;
     exit;
   end;
-  // Set mask first; a failed registration must force a full scan.
+  // The common case writes into already allocated capacity. No allocation,
+  // exception frame or temporary fallback state is needed on this path.
+  if (fDirtyIndexCount < length(fDirtyIndexIDs))
+     {$ifdef RESTMEMORY_UPDI_FAULTS}
+     and (fDirtyIndexFault <> 1)
+     {$endif RESTMEMORY_UPDI_FAULTS} then
+  begin
+    fDirtyIndexIDs[fDirtyIndexCount] := aRec.IDValue;
+    inc(fDirtyIndexCount);
+  end
+  else
+    DirtyIndexRegisterGrow(aRec.IDValue);
+end;
+
+procedure TRestStorageInMemory.DirtyIndexRegisterGrow(ID: TID);
+begin
+  // The dirty mask is already committed. Any allocation failure forces scan.
   fDirtyIndexScan := true;
   try
     {$ifdef RESTMEMORY_UPDI_FAULTS}
     DirtyIndexInjectFault(1);
     {$endif RESTMEMORY_UPDI_FAULTS}
-    AddInt64(fDirtyIndexIDs, fDirtyIndexCount, aRec.IDValue);
+    AddInt64(fDirtyIndexIDs, fDirtyIndexCount, ID);
     fDirtyIndexScan := false;
   except
     on E: EOutOfMemory do
