@@ -749,6 +749,10 @@ type
     fDirtyIndexCount: integer;
     fDirtyIndexEnabled, fDirtyIndexScan, fDirtyIndexUnsafe: boolean;
     fDirtyIndexCapturing, fDirtyIndexCaptureChanged: boolean;
+    {$ifdef RESTMEMORY_UPDI_FAULTS}
+    fDirtyIndexFault: integer;
+    procedure DirtyIndexInjectFault(Point: integer);
+    {$endif RESTMEMORY_UPDI_FAULTS}
     fCommitShouldNotUpdateFile: boolean;
     function UniqueFieldsUpdateOK(aRec: TOrm; aUpdateIndex: integer;
       aFields: PFieldBits): boolean;
@@ -1050,6 +1054,10 @@ type
     /// diagnostic state of the optional index
     function TrackChangesDirtyIndexState(out Pending: integer;
       out ScanFallback: boolean): boolean;
+    {$ifdef RESTMEMORY_UPDI_FAULTS}
+    /// test-only one-shot allocation fault: 1=registration, 2=resolution
+    procedure TrackChangesInjectDirtyIndexFault(Point: integer);
+    {$endif RESTMEMORY_UPDI_FAULTS}
     /// low-level TOnFindWhereEqual callback doing nothing
     class procedure DoNothingEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
     /// low-level TOnFindWhereEqual callback making PPointer(aDest)^ := aRec
@@ -2382,6 +2390,9 @@ begin
   // Set mask first; a failed registration must force a full scan.
   fDirtyIndexScan := true;
   try
+    {$ifdef RESTMEMORY_UPDI_FAULTS}
+    DirtyIndexInjectFault(1);
+    {$endif RESTMEMORY_UPDI_FAULTS}
     AddInt64(fDirtyIndexIDs, fDirtyIndexCount, aRec.IDValue);
     fDirtyIndexScan := false;
   except
@@ -2400,6 +2411,9 @@ begin
   result := 0;
   if fDirtyIndexCount = 0 then
     exit;
+  {$ifdef RESTMEMORY_UPDI_FAULTS}
+  DirtyIndexInjectFault(2);
+  {$endif RESTMEMORY_UPDI_FAULTS}
   SetLength(slots, fDirtyIndexCount);
   // Local search key: do not introduce a new user of the shared fSearchRec.
   key := NewOrmInstance;
@@ -2430,6 +2444,34 @@ begin
       inc(result);
     end;
 end;
+
+{$ifdef RESTMEMORY_UPDI_FAULTS}
+procedure TRestStorageInMemory.DirtyIndexInjectFault(Point: integer);
+begin
+  if fDirtyIndexFault = Point then
+  begin
+    fDirtyIndexFault := 0;
+    {$ifdef FPC}
+    SysUtils.OutOfMemoryError;
+    {$else}
+    raise EOutOfMemory.Create('Lab injected dirty-index allocation failure');
+    {$endif FPC}
+  end;
+end;
+
+procedure TRestStorageInMemory.TrackChangesInjectDirtyIndexFault(Point: integer);
+begin
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesInjectDirtyIndexFault'{$endif});
+  try
+    if fTrackChangesAndFlushRunning or fDirtyIndexCapturing or
+       (Point < 0) or (Point > 2) then
+      ERestStorage.RaiseUtf8('%.invalid dirty-index fault configuration', [self]);
+    fDirtyIndexFault := Point;
+  finally
+    StorageUnLock;
+  end;
+end;
+{$endif RESTMEMORY_UPDI_FAULTS}
 
 procedure TRestStorageInMemory.CheckDirtyIndexCaptureWrite;
 begin
