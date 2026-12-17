@@ -751,9 +751,11 @@ type
     fDirtyIndexCapturing, fDirtyIndexCaptureChanged: boolean;
     {$ifdef RESTMEMORY_UPDI_FAULTS}
     fDirtyIndexFault: integer;
-    procedure DirtyIndexInjectFault(Point: integer);
     {$endif RESTMEMORY_UPDI_FAULTS}
     fCommitShouldNotUpdateFile: boolean;
+    {$ifdef RESTMEMORY_UPDI_FAULTS}
+    procedure DirtyIndexInjectFault(Point: integer);
+    {$endif RESTMEMORY_UPDI_FAULTS}
     function UniqueFieldsUpdateOK(aRec: TOrm; aUpdateIndex: integer;
       aFields: PFieldBits): boolean;
     procedure RaiseGetItemOutOfRange(Index: integer);
